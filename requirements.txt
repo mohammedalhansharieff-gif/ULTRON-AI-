@@ -21,9 +21,11 @@ miniaudio>=1.59              # Low-latency streaming MP3 decoder for EdgeTTS
 pyttsx3>=2.90                # SAPI5 offline speech fallback engine
 SpeechRecognition>=3.10.0    # STT input audio processing
 
-# ── Song & Music Recognition (Shazam) ──────────────────────────────────────
+# ── Song & Music Recognition (Shazam + YouTube Music) ─────────────────────
 shazamio>=0.9.0              # Acoustic fingerprinting / Shazam song recognition
 soundfile>=0.12.0            # Audio file encoding/decoding
+ytmusicapi>=1.12.0           # YouTube Music official song resolution
+pyaudiowpatch>=0.2.12        # WASAPI Loopback system audio recording
 
 # ── Web search & browser control ──────────────────────────────────────────────
 requests>=2.31,<3

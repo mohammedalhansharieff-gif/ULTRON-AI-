@@ -1,8 +1,11 @@
 """
-Song & Music Identifier for Ultron (Powered by Shazam + YTMusic + iTunes Intelligence).
-Listens to ambient audio / playing music via microphone,
-identifies the song using Shazam acoustic fingerprinting + AI lyrics recognition,
-and immediately plays the exact song on YouTube using official YouTube Music / YouTube video ID resolution.
+Song & Music Identifier for Ultron (Hyper-Sonic Precision Engine).
+Listens for 5 SECONDS to ambient audio from BOTH:
+  1. Internal PC System Sound / Speakers (via WASAPI Loopback)
+  2. External Microphone Array (Realtek Audio / Headphones)
+
+Recognizes the track via Shazam Acoustic Fingerprinting + AI Lyrics matching,
+and IMMEDIATELY opens YouTube and auto-plays the exact song.
 """
 from __future__ import annotations
 
@@ -17,6 +20,12 @@ import webbrowser
 import urllib.request
 from pathlib import Path
 from urllib.parse import quote_plus
+
+try:
+    import pyaudiowpatch as pyaudio
+    _PYAUDIO_OK = True
+except ImportError:
+    _PYAUDIO_OK = False
 
 try:
     import sounddevice as sd
@@ -40,34 +49,93 @@ except ImportError:
     _YTMUSIC_OK = False
 
 
-def _search_itunes(query: str) -> dict | None:
-    """Fallback search using iTunes API if Shazam fails or speech text is captured."""
-    try:
-        clean = re.sub(r"[^\w\s]", " ", query).strip()
-        url = f"https://itunes.apple.com/search?term={quote_plus(clean)}&media=music&limit=1"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode())
-            results = data.get("results", [])
-            if results:
-                return {
-                    "title": results[0].get("trackName", ""),
-                    "artist": results[0].get("artistName", ""),
-                }
-    except Exception as e:
-        print(f"[MusicIdentifier] iTunes lookup note: {e}")
-    return None
+def _record_audio_5s(output_wav: str, duration: int = 5):
+    """
+    Ultra-sensitive dual capture:
+    First tries WASAPI Loopback (captures whatever is playing on the computer crystal clear).
+    If loopback has silence (user playing from phone/room), captures from the microphone.
+    """
+    captured = False
+
+    # Attempt 1: Capture from PC Speakers Loopback (if song is playing on YouTube, Spotify, browser, player)
+    if _PYAUDIO_OK:
+        try:
+            p = pyaudio.PyAudio()
+            wasapi_info = p.get_host_api_info_by_type(pyaudio.paWASAPI)
+            default_speakers = p.get_device_info_by_index(wasapi_info["defaultOutputDevice"])
+            loopback_dev = None
+            for loopback in p.get_loopback_device_info_generator():
+                if default_speakers["name"] in loopback["name"]:
+                    loopback_dev = loopback
+                    break
+
+            if loopback_dev:
+                channels = loopback_dev["maxInputChannels"]
+                rate = int(loopback_dev["defaultSampleRate"])
+                stream = p.open(
+                    format=pyaudio.paInt16,
+                    channels=channels,
+                    rate=rate,
+                    input=True,
+                    input_device_index=loopback_dev["index"]
+                )
+                print(f"[MusicIdentifier] 🔊 Listening to PC Audio Output ({duration}s)...")
+                frames = []
+                chunk = 1024
+                total_chunks = int((rate / chunk) * duration)
+                for _ in range(total_chunks):
+                    data = stream.read(chunk, exception_on_overflow=False)
+                    frames.append(data)
+                stream.stop_stream()
+                stream.close()
+                p.terminate()
+
+                raw_bytes = b"".join(frames)
+                arr = np.frombuffer(raw_bytes, dtype=np.int16)
+                rms = float(np.sqrt(np.mean(arr.astype(np.float32) ** 2)))
+                print(f"[MusicIdentifier] Loopback audio captured RMS: {rms:.1f}")
+
+                # If PC sound is playing, write it directly!
+                if rms > 80.0:
+                    sf.write(output_wav, arr, rate)
+                    captured = True
+                    print("[MusicIdentifier] ✅ Using crystal-clear PC audio source.")
+        except Exception as e:
+            print(f"[MusicIdentifier] Loopback attempt note: {e}")
+
+    # Attempt 2: Capture from High-Gain Microphone (if song is playing on phone/speaker in room)
+    if not captured:
+        try:
+            sample_rate = 44100
+            print(f"[MusicIdentifier] 🎙️ Listening through Microphone Sensor ({duration}s, High Gain)...")
+            rec = sd.rec(int(duration * sample_rate), samplerate=sample_rate, channels=1, dtype="float32")
+            sd.wait()
+
+            # Dynamic software amplification (boost quiet audio so Shazam catches subtle riffs)
+            max_val = np.max(np.abs(rec))
+            if max_val > 0.0001:
+                # Amplify up to 0.85 peak
+                boost_factor = min(20.0, 0.85 / max_val)
+                rec = rec * boost_factor
+                print(f"[MusicIdentifier] Amplified mic audio by {boost_factor:.1f}x (Peak: {np.max(np.abs(rec)):.2f})")
+
+            sf.write(output_wav, rec, sample_rate)
+            captured = True
+        except Exception as e:
+            print(f"[MusicIdentifier] Mic capture failed: {e}")
+
+    return captured
 
 
 def _play_on_youtube(query: str, video_id: str | None = None) -> bool:
-    """Searches and opens the song directly on YouTube with immediate autoplay."""
+    """Instantly launches YouTube and plays the exact song."""
     try:
         if video_id:
             url = f"https://www.youtube.com/watch?v={video_id}"
             webbrowser.open(url)
             return True
 
-        # Try YTMusic direct lookup for exact official video ID
+        # Check YTMusic for exact official videoId
         if _YTMUSIC_OK:
             try:
                 yt = ytmusicapi.YTMusic()
@@ -75,16 +143,14 @@ def _play_on_youtube(query: str, video_id: str | None = None) -> bool:
                 if res and res[0].get("videoId"):
                     vid = res[0]["videoId"]
                     url = f"https://www.youtube.com/watch?v={vid}"
-                    print(f"[MusicIdentifier] Found exact YTMusic videoId: {vid}")
+                    print(f"[MusicIdentifier] Launching exact YouTube song: {url}")
                     webbrowser.open(url)
                     return True
             except Exception as _ye:
-                print(f"[MusicIdentifier] YTMusic search fallback: {_ye}")
+                print(f"[MusicIdentifier] YTMusic search note: {_ye}")
 
         from actions.youtube_video import _search_video_id, _open_url
-        vid = _search_video_id(f"{query} official video audio")
-        if not vid:
-            vid = _search_video_id(query)
+        vid = _search_video_id(f"{query} song")
         if vid:
             url = f"https://www.youtube.com/watch?v={vid}"
             _open_url(url)
@@ -92,7 +158,7 @@ def _play_on_youtube(query: str, video_id: str | None = None) -> bool:
     except Exception as e:
         print(f"[MusicIdentifier] YouTube helper fallback: {e}")
 
-    # Ultimate fallback to filtered search
+    # Fallback: Direct YouTube search play
     search_url = f"https://www.youtube.com/results?search_query={quote_plus(query)}"
     webbrowser.open(search_url)
     return True
@@ -110,12 +176,12 @@ async def _fingerprint_shazam(wav_path: str) -> dict | None:
                 "source": "shazam"
             }
     except Exception as e:
-        print(f"[MusicIdentifier] Shazam engine error: {e}")
+        print(f"[MusicIdentifier] Shazam match note: {e}")
     return None
 
 
 def _transcribe_lyrics(wav_path: str) -> str:
-    """Uses Google STT to listen to sung lyrics from the recorded music chunk."""
+    """Extracts lyrics if Shazam fingerprint misses."""
     if not _SR_OK:
         return ""
     try:
@@ -138,38 +204,27 @@ def identify_song(
     response=None,
 ) -> str:
     params = parameters or {}
-    duration = int(params.get("duration", 8))
-    duration = max(5, min(duration, 15))  # Clamp between 5s and 15s
+    duration = 5  # Fixed exactly to 5 seconds as requested for ultra-fast recognition
     auto_play = params.get("auto_play", True)
 
     if not _SHAZAM_OK:
-        return "Music recognition libraries missing. Please run: pip install shazamio sounddevice soundfile numpy ytmusicapi"
+        return "Music recognition libraries missing. Please run: pip install shazamio sounddevice soundfile numpy ytmusicapi pyaudiowpatch"
 
     if player:
-        player.write_log(f"[Music] 🎵 Audio sensor listening to track for {duration}s...")
+        player.write_log(f"[Music] 🎵 Sonic sensor active: listening to song (5s)...")
     if speak:
-        speak("Listening to the music now, Boss. Hold on.")
+        speak("Listening to the music now, Boss. 5 seconds.")
 
     temp_wav = None
     try:
-        sample_rate = 44100
-        channels = 1
-
-        print(f"[MusicIdentifier] 🎙️ Recording {duration}s sample for acoustic fingerprinting...")
-        rec = sd.rec(int(duration * sample_rate), samplerate=sample_rate, channels=channels, dtype="float32")
-        sd.wait()
-
-        # Amplify audio if low volume
-        max_val = np.max(np.abs(rec))
-        if max_val > 0.0005 and max_val < 0.5:
-            rec = rec * (0.8 / max_val)
-
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
             temp_wav = tf.name
-        sf.write(temp_wav, rec, sample_rate)
 
-        # Step 1: Acoustic Fingerprinting via Shazam
-        print("[MusicIdentifier] 🔍 Matching acoustic waveform against Shazam database...")
+        # Record exactly 5 seconds
+        _record_audio_5s(temp_wav, duration=duration)
+
+        # Step 1: Instant Shazam Fingerprinting
+        print("[MusicIdentifier] ⚡ Running Shazam acoustic recognition...")
         track_info = None
         try:
             track_info = asyncio.run(_fingerprint_shazam(temp_wav))
@@ -178,28 +233,19 @@ def identify_song(
             with concurrent.futures.ThreadPoolExecutor() as pool:
                 track_info = pool.submit(lambda: asyncio.run(_fingerprint_shazam(temp_wav))).result()
 
-        # Step 2: Fallback to lyrics extraction if Shazam missed ambient sound
+        # Step 2: Fallback to lyrics extraction
         if not track_info or not track_info.get("title"):
-            print("[MusicIdentifier] Acoustic fingerprint signature faint. Analyzing lyrical phonetics...")
+            print("[MusicIdentifier] Checking sung lyrics / vocal signature...")
             lyrics = _transcribe_lyrics(temp_wav)
             if lyrics and len(lyrics) > 3:
-                print(f"[MusicIdentifier] Lyrics captured: '{lyrics}'. Resolving song title...")
-                itunes_match = _search_itunes(lyrics)
-                if itunes_match:
-                    track_info = {
-                        "title": itunes_match["title"],
-                        "artist": itunes_match["artist"],
-                        "source": "lyrics_search"
-                    }
-                else:
-                    track_info = {
-                        "title": lyrics,
-                        "artist": "",
-                        "source": "lyrics_direct"
-                    }
+                track_info = {
+                    "title": lyrics,
+                    "artist": "",
+                    "source": "lyrics"
+                }
 
         if not track_info or not track_info.get("title"):
-            msg = "I listened carefully Boss, but could not detect the song signature. The audio might be too faint or muffled."
+            msg = "Could not identify the song clearly, Boss. Please bring the music closer."
             if speak:
                 speak(msg)
             return msg
@@ -210,18 +256,20 @@ def identify_song(
 
         log_msg = f"Track Detected: '{title}' {f'by {artist}' if artist else ''}"
         if player:
-            player.write_log(f"[Music] ✅ {log_msg}")
+            player.write_log(f"[Music] 🎯 {log_msg}")
         print(f"[MusicIdentifier] {log_msg}")
 
         reply = f"Recognized track: {title}"
         if artist:
             reply += f" by {artist}"
 
+        # Step 3: INSTANT AUTOPLAY ON YOUTUBE
         if auto_play:
-            reply += ". Playing it on YouTube now, Boss."
-            if speak:
-                speak(f"That's {title}, Boss. Playing it on YouTube now.")
+            reply += ". Launching on YouTube now."
+            # Open browser immediately without waiting for TTS
             _play_on_youtube(full_query)
+            if speak:
+                speak(f"That's {title}, Boss. Playing on YouTube.")
         else:
             if speak:
                 speak(f"That's {title}, Boss.")
@@ -242,17 +290,17 @@ def identify_song(
 
 TOOL = {
     "name": "identify_song",
-    "description": "Listens to the audio/song playing in the room or on the computer, detects what song it is using acoustic fingerprinting (Shazam + lyrics recognition), and automatically opens and plays the exact song on YouTube. ALWAYS call this tool whenever user asks: 'gana sun kar bata', 'gaana suno', 'which song is this', 'konsa gana hai', 'song identify kar', or 'detect song'.",
+    "description": "Listens for exactly 5 seconds to ambient music or computer audio, identifies what song it is with high sensitivity, and instantly opens and plays it on YouTube. Use this whenever the user asks: 'gana sun kar bata', 'gaana suno', 'which song is this', 'konsa gana hai', 'song identify kar', or 'detect song'.",
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "duration": {
                 "type": "INTEGER",
-                "description": "How many seconds to listen for the song (default: 8 seconds)."
+                "description": "Duration in seconds (default: 5)."
             },
             "auto_play": {
                 "type": "BOOLEAN",
-                "description": "Whether to automatically open and play the identified song on YouTube (default: true)."
+                "description": "Whether to auto-open on YouTube (default: true)."
             }
         },
         "required": []
