@@ -839,64 +839,81 @@ def call_unified(
         payload["tools"] = _format_tools_for_openai(tools)
         payload["tool_choice"] = "auto"
 
-    try:
-        resp = requests.post(endpoint, headers=headers, json=payload, timeout=timeout)
-        resp.raise_for_status()
-        res_json = resp.json()
-        choice = res_json.get("choices", [{}])[0]
-        msg = choice.get("message", {})
-        raw_tc = msg.get("tool_calls") or []
-        tc_list = []
-        for t in raw_tc:
-            fn = t.get("function", {})
-            args = fn.get("arguments", {})
-            if isinstance(args, str):
+    # Try the requested model first, then auto-fallback across robust models if rate-limited / unavailable
+    fallback_models = [m]
+    if p == "omniroute":
+        for cand in ["ddgw/claude-haiku-4-5", "ddgw/tinfoil/gpt-oss-120b", "ddgw/mistral-small-2603", "ddgw/gpt-5.4-mini"]:
+            if cand not in fallback_models:
+                fallback_models.append(cand)
+
+    last_err = None
+    for attempt_model in fallback_models:
+        payload["model"] = attempt_model
+        try:
+            resp = requests.post(endpoint, headers=headers, json=payload, timeout=timeout)
+            if resp.status_code in (429, 502, 503) and attempt_model != fallback_models[-1]:
+                print(f"[LLM] Model {attempt_model} returned {resp.status_code}, falling back to next candidate...")
+                continue
+            resp.raise_for_status()
+            res_json = resp.json()
+            choice = res_json.get("choices", [{}])[0]
+            msg = choice.get("message", {})
+            raw_tc = msg.get("tool_calls") or []
+            tc_list = []
+            for t in raw_tc:
+                fn = t.get("function", {})
+                args = fn.get("arguments", {})
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except Exception:
+                        pass
+                tc_list.append({
+                    "id": t.get("id", ""),
+                    "function": {
+                        "name": fn.get("name", ""),
+                        "arguments": args,
+                    }
+                })
+
+            content_str = (msg.get("content") or "").strip()
+
+            # Parse text-based JSON tool calls if no native tool calls exist
+            if not tc_list and ("{" in content_str and "}" in content_str):
                 try:
-                    args = json.loads(args)
+                    m_json = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", content_str, re.DOTALL)
+                    raw_json = m_json.group(1) if m_json else None
+                    if not raw_json:
+                        m_raw = re.search(r"\{[^{}]*\"tool\"\s*:\s*\"[^\"]+\"[^{}]*\}", content_str, re.DOTALL)
+                        raw_json = m_raw.group(0) if m_raw else None
+                    if raw_json:
+                        parsed = json.loads(raw_json)
+                        tool_name = parsed.get("tool") or parsed.get("action")
+                        tool_args = parsed.get("args") or parsed.get("arguments") or {}
+                        if tool_name:
+                            tc_list.append({
+                                "id": "call_omniroute_1",
+                                "function": {
+                                    "name": tool_name,
+                                    "arguments": tool_args,
+                                }
+                            })
+                            content_str = re.sub(r"```(?:json)?\s*\{.*?\}\s*```", "", content_str, flags=re.DOTALL).strip()
+                            content_str = content_str.replace(raw_json, "").strip()
                 except Exception:
                     pass
-            tc_list.append({
-                "id": t.get("id", ""),
-                "function": {
-                    "name": fn.get("name", ""),
-                    "arguments": args,
-                }
-            })
 
-        content_str = (msg.get("content") or "").strip()
-
-        # Parse text-based JSON tool calls if no native tool calls exist
-        if not tc_list and ("{" in content_str and "}" in content_str):
-            try:
-                m_json = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", content_str, re.DOTALL)
-                raw_json = m_json.group(1) if m_json else None
-                if not raw_json:
-                    m_raw = re.search(r"\{[^{}]*\"tool\"\s*:\s*\"[^\"]+\"[^{}]*\}", content_str, re.DOTALL)
-                    raw_json = m_raw.group(0) if m_raw else None
-                if raw_json:
-                    parsed = json.loads(raw_json)
-                    tool_name = parsed.get("tool") or parsed.get("action")
-                    tool_args = parsed.get("args") or parsed.get("arguments") or {}
-                    if tool_name:
-                        tc_list.append({
-                            "id": "call_omniroute_1",
-                            "function": {
-                                "name": tool_name,
-                                "arguments": tool_args,
-                            }
-                        })
-                        content_str = re.sub(r"```(?:json)?\s*\{.*?\}\s*```", "", content_str, flags=re.DOTALL).strip()
-                        content_str = content_str.replace(raw_json, "").strip()
-            except Exception:
-                pass
-
-        return {
-            "content": content_str,
-            "tool_calls": tc_list,
-        }
-    except Exception as e:
-        print(f"[LLM] {p} call failed at {endpoint}: {e}")
-        raise
+            return {
+                "content": content_str,
+                "tool_calls": tc_list,
+            }
+        except Exception as e:
+            last_err = e
+            if attempt_model != fallback_models[-1]:
+                print(f"[LLM] Error with {attempt_model}: {e}. Retrying next model...")
+                continue
+            print(f"[LLM] {p} call failed at {endpoint}: {e}")
+            raise last_err
 
 
 def call_unified_text(
