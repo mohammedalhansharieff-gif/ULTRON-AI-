@@ -1140,6 +1140,19 @@ class JarvisLive:
                     f"Sure {name}, hold on a second, pulling up the forecast for you.",
                 ])
 
+        # Song / Music identification queries
+        if "identify_song" in fn or any(w in t_lower for w in ("gana sun", "gaana sun", "song sun", "which song", "konsa gana", "kaun sa gana", "identify song", "detect song")):
+            if is_hindi:
+                return random.choice([
+                    f"Sun raha hoon {name}, dhyan se sunke bata raha hoon, thoda ruko.",
+                    f"Haan {name}, music track analyze kar raha hoon, ek second.",
+                ])
+            else:
+                return random.choice([
+                    f"Listening to the track right now {name}, hold on.",
+                    f"Analyzing the audio signature now {name}, one moment.",
+                ])
+
         # Media / YouTube / Music
         if any(k in fn for k in ("youtube", "media", "video")) or any(w in t_lower for w in ("play", "song", "music", "gana", "video", "lofi", "lo-fi")):
             if is_hindi:

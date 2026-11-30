@@ -818,6 +818,7 @@ def call_unified(
             "- code_helper(action, language, prompt, file_path): writes, fixes, explains, or audits code (actions: 'generate', 'fix', 'explain', 'review')\n"
             "- web_search(query, mode): searches the live web for facts, OR opens Google Images in browser if user asks to see photos/images/pictures (e.g. mode='image', query='iron man wallpaper')\n"
             "- youtube_video(query): searches and plays YouTube video\n"
+            "- identify_song(duration, auto_play): listens to music/song playing around or on PC, identifies it via Shazam, and plays it on YouTube. Use when user asks: 'gana sun kar bata', 'which song is this', 'identify song', 'gaana suno aur chalao'.\n"
             "- weather_report(location): current weather forecast\n"
             "- media_controller(action): play, pause, next, volume control\n"
             "- computer_control(action): volume, mute, sleep, lock, shutdown, screenshot\n"
