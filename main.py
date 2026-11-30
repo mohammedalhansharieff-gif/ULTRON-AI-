@@ -1237,37 +1237,37 @@ class JarvisLive:
                 pass
         print(f"[Ultron] Processing command: '{text}' using {provider.upper()} ({model})...")
 
-        # Fast-path intent interceptor: Direct offline/local trigger for instant music identification
-        t_low = (text or "").lower()
-        if any(phrase in t_low for phrase in ("gana sun", "gaana sun", "song sun", "which song", "konsa gana", "kaun sa gana", "identify song", "detect song", "song bata", "gana bata", "identify this song")):
-            print(f"[Ultron FastPath] Intercepted song identification directive: '{text}'")
-            res = {
-                "content": "Listening to the track right now, Boss. Hold on.",
-                "tool_calls": [
-                    {
-                        "id": "direct_identify_song",
-                        "function": {
-                            "name": "identify_song",
-                            "arguments": {"duration": 8, "auto_play": True}
+        loop = asyncio.get_event_loop()
+        try:
+            # Fast-path intent interceptor: Direct offline/local trigger for instant music identification
+            t_low = (text or "").lower()
+            if any(phrase in t_low for phrase in ("gana sun", "gaana sun", "song sun", "which song", "konsa gana", "kaun sa gana", "identify song", "detect song", "song bata", "gana bata", "identify this song")):
+                print(f"[Ultron FastPath] Intercepted song identification directive: '{text}'")
+                res = {
+                    "content": "Listening to the track right now, Boss. Hold on.",
+                    "tool_calls": [
+                        {
+                            "id": "direct_identify_song",
+                            "function": {
+                                "name": "identify_song",
+                                "arguments": {"duration": 8, "auto_play": True}
+                            }
                         }
-                    }
-                ]
-            }
-        else:
-            # Build unified prompt & tool declarations
-            sys_prompt, tools_decl = self._build_full_system_prompt()
-
-            loop = asyncio.get_event_loop()
-            res = await loop.run_in_executor(
-                None,
-                lambda: llm_client.call_unified(
-                    prompt_or_messages=text,
-                    system=sys_prompt,
-                    tools=tools_decl,
-                    provider=provider,
-                    model=model,
+                    ]
+                }
+            else:
+                # Build unified prompt & tool declarations
+                sys_prompt, tools_decl = self._build_full_system_prompt()
+                res = await loop.run_in_executor(
+                    None,
+                    lambda: llm_client.call_unified(
+                        prompt_or_messages=text,
+                        system=sys_prompt,
+                        tools=tools_decl,
+                        provider=provider,
+                        model=model,
+                    )
                 )
-            )
 
             reply = res.get("content", "")
             tool_calls = res.get("tool_calls", [])
