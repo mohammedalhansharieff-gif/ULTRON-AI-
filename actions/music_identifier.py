@@ -1,8 +1,8 @@
 """
-Song & Music Identifier for Ultron.
-Listens to ambient audio / playing music via microphone (or stereo mix),
-identifies the song using Shazam acoustic fingerprinting + AI audio transcription / lyrics match,
-and automatically launches and plays the exact matching song on YouTube.
+Song & Music Identifier for Ultron (Powered by Shazam + YTMusic + iTunes Intelligence).
+Listens to ambient audio / playing music via microphone,
+identifies the song using Shazam acoustic fingerprinting + AI lyrics recognition,
+and immediately plays the exact song on YouTube using official YouTube Music / YouTube video ID resolution.
 """
 from __future__ import annotations
 
@@ -33,6 +33,12 @@ try:
 except ImportError:
     _SR_OK = False
 
+try:
+    import ytmusicapi
+    _YTMUSIC_OK = True
+except ImportError:
+    _YTMUSIC_OK = False
+
 
 def _search_itunes(query: str) -> dict | None:
     """Fallback search using iTunes API if Shazam fails or speech text is captured."""
@@ -53,9 +59,28 @@ def _search_itunes(query: str) -> dict | None:
     return None
 
 
-def _play_on_youtube(query: str) -> bool:
-    """Searches and opens the song directly on YouTube."""
+def _play_on_youtube(query: str, video_id: str | None = None) -> bool:
+    """Searches and opens the song directly on YouTube with immediate autoplay."""
     try:
+        if video_id:
+            url = f"https://www.youtube.com/watch?v={video_id}"
+            webbrowser.open(url)
+            return True
+
+        # Try YTMusic direct lookup for exact official video ID
+        if _YTMUSIC_OK:
+            try:
+                yt = ytmusicapi.YTMusic()
+                res = yt.search(query, filter="songs")
+                if res and res[0].get("videoId"):
+                    vid = res[0]["videoId"]
+                    url = f"https://www.youtube.com/watch?v={vid}"
+                    print(f"[MusicIdentifier] Found exact YTMusic videoId: {vid}")
+                    webbrowser.open(url)
+                    return True
+            except Exception as _ye:
+                print(f"[MusicIdentifier] YTMusic search fallback: {_ye}")
+
         from actions.youtube_video import _search_video_id, _open_url
         vid = _search_video_id(f"{query} official video audio")
         if not vid:
@@ -67,7 +92,7 @@ def _play_on_youtube(query: str) -> bool:
     except Exception as e:
         print(f"[MusicIdentifier] YouTube helper fallback: {e}")
 
-    # Fallback to direct browser search/play
+    # Ultimate fallback to filtered search
     search_url = f"https://www.youtube.com/results?search_query={quote_plus(query)}"
     webbrowser.open(search_url)
     return True
@@ -97,7 +122,6 @@ def _transcribe_lyrics(wav_path: str) -> str:
         recognizer = sr.Recognizer()
         with sr.AudioFile(wav_path) as source:
             audio_data = recognizer.record(source)
-        # Try Indian English / Hindi mix first
         try:
             return recognizer.recognize_google(audio_data, language="hi-IN").strip()
         except Exception:
@@ -119,10 +143,10 @@ def identify_song(
     auto_play = params.get("auto_play", True)
 
     if not _SHAZAM_OK:
-        return "Music recognition libraries missing. Please run: pip install shazamio sounddevice soundfile numpy"
+        return "Music recognition libraries missing. Please run: pip install shazamio sounddevice soundfile numpy ytmusicapi"
 
     if player:
-        player.write_log(f"[Music] 🎵 Audio sensor listening to music for {duration}s...")
+        player.write_log(f"[Music] 🎵 Audio sensor listening to track for {duration}s...")
     if speak:
         speak("Listening to the music now, Boss. Hold on.")
 
@@ -137,7 +161,7 @@ def identify_song(
 
         # Amplify audio if low volume
         max_val = np.max(np.abs(rec))
-        if max_val > 0.001 and max_val < 0.5:
+        if max_val > 0.0005 and max_val < 0.5:
             rec = rec * (0.8 / max_val)
 
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
@@ -146,6 +170,7 @@ def identify_song(
 
         # Step 1: Acoustic Fingerprinting via Shazam
         print("[MusicIdentifier] 🔍 Matching acoustic waveform against Shazam database...")
+        track_info = None
         try:
             track_info = asyncio.run(_fingerprint_shazam(temp_wav))
         except RuntimeError:
@@ -153,12 +178,12 @@ def identify_song(
             with concurrent.futures.ThreadPoolExecutor() as pool:
                 track_info = pool.submit(lambda: asyncio.run(_fingerprint_shazam(temp_wav))).result()
 
-        # Step 2: Fallback to lyrics extraction if Shazam didn't catch live ambient audio
+        # Step 2: Fallback to lyrics extraction if Shazam missed ambient sound
         if not track_info or not track_info.get("title"):
-            print("[MusicIdentifier] Shazam signature missed. Analyzing lyrical patterns...")
+            print("[MusicIdentifier] Acoustic fingerprint signature faint. Analyzing lyrical phonetics...")
             lyrics = _transcribe_lyrics(temp_wav)
             if lyrics and len(lyrics) > 3:
-                print(f"[MusicIdentifier] Lyrics captured: '{lyrics}'. Looking up track...")
+                print(f"[MusicIdentifier] Lyrics captured: '{lyrics}'. Resolving song title...")
                 itunes_match = _search_itunes(lyrics)
                 if itunes_match:
                     track_info = {
@@ -174,7 +199,7 @@ def identify_song(
                     }
 
         if not track_info or not track_info.get("title"):
-            msg = "I listened Boss, but could not detect the song clearly. The music might be too low or noisy."
+            msg = "I listened carefully Boss, but could not detect the song signature. The audio might be too faint or muffled."
             if speak:
                 speak(msg)
             return msg
