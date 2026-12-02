@@ -231,140 +231,134 @@ def _is_command_echo(text: str) -> bool:
 
 def _identify_progressive(duration: int = 6, player=None) -> tuple[dict | None, str | None]:
     """
-    Capture PC Loopback + Microphone in progressive slices (2.5s -> 4.5s -> 6.0s).
-    Runs Shazam after each slice and returns IMMEDIATELY as soon as a song matches,
-    never waiting for the full window or song end.
+    Thread-safe progressive dual-source Shazam:
+    1) Probes PC WASAPI Loopback (0.35s) if PyAudioWPatch is available.
+    2) If PC audio is active, captures progressive slices (2.5s -> 4.5s -> 6.0s) from Loopback.
+    3) Otherwise closes PyAudio first (no PortAudio cross-thread race) and captures progressive slices from Mic.
+    Returns IMMEDIATELY as soon as Shazam matches a track.
     """
-    import concurrent.futures
-
     slices = [2.5, 2.0, max(1.0, float(duration) - 4.5)]
     if duration <= 3:
         slices = [float(duration)]
 
-    # Open WASAPI loopback stream if available
-    p = None
-    lb_stream = None
-    lb_channels = 1
-    lb_rate = 44100
+    temp_files: list[str] = []
+    last_best_wav: str | None = None
+
+    # Step 1: Quick WASAPI loopback probe & progressive capture (single-threaded PortAudio)
     if _PYAUDIO_OK:
+        p = None
+        lb_stream = None
         try:
             p = pyaudio.PyAudio()
             wasapi_info = p.get_host_api_info_by_type(pyaudio.paWASAPI)
             default_speakers = p.get_device_info_by_index(wasapi_info["defaultOutputDevice"])
+            lb_dev = None
             for loopback in p.get_loopback_device_info_generator():
                 if default_speakers["name"] in loopback["name"]:
-                    lb_channels = max(1, int(loopback["maxInputChannels"]))
-                    lb_rate = int(loopback["defaultSampleRate"])
-                    lb_stream = p.open(
-                        format=pyaudio.paInt16,
-                        channels=lb_channels,
-                        rate=lb_rate,
-                        input=True,
-                        input_device_index=loopback["index"],
-                    )
+                    lb_dev = loopback
                     break
+
+            if lb_dev is not None:
+                lb_channels = max(1, int(lb_dev["maxInputChannels"]))
+                lb_rate = int(lb_dev["defaultSampleRate"])
+                lb_stream = p.open(
+                    format=pyaudio.paInt16,
+                    channels=lb_channels,
+                    rate=lb_rate,
+                    input=True,
+                    input_device_index=lb_dev["index"],
+                )
+                chunk = 1024
+                probe_chunks = max(4, int((lb_rate / chunk) * 0.35))
+                lb_frames = [lb_stream.read(chunk, exception_on_overflow=False) for _ in range(probe_chunks)]
+                probe_arr = np.frombuffer(b"".join(lb_frames), dtype=np.int16)
+                probe_rms = float(np.sqrt(np.mean(probe_arr.astype(np.float32) ** 2))) if probe_arr.size else 0.0
+
+                if probe_rms > 25.0:
+                    print(f"[MusicIdentifier] 🔊 PC Audio active (RMS {probe_rms:.1f}), running progressive Shazam...")
+                    elapsed = 0.35
+                    for idx, sec in enumerate(slices):
+                        if sec <= 0.2:
+                            continue
+                        read_sec = max(0.5, sec - (0.35 if idx == 0 else 0.0))
+                        elapsed += read_sec
+                        n_chunks = max(1, int((lb_rate / chunk) * read_sec))
+                        for _ in range(n_chunks):
+                            lb_frames.append(lb_stream.read(chunk, exception_on_overflow=False))
+
+                        arr_lb = np.frombuffer(b"".join(lb_frames), dtype=np.int16)
+                        if lb_channels > 1 and arr_lb.size >= lb_channels:
+                            arr_lb = arr_lb.reshape(-1, lb_channels).mean(axis=1).astype(np.int16)
+                        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                            lb_wav = tf.name
+                        sf.write(lb_wav, arr_lb, lb_rate, subtype="PCM_16")
+                        temp_files.append(lb_wav)
+                        last_best_wav = lb_wav
+
+                        print(f"[MusicIdentifier] ⚡ Running Shazam (loopback, {elapsed:.1f}s)...")
+                        track_info = _run_shazam_sync(lb_wav)
+                        if track_info and track_info.get("title"):
+                            print(f"[MusicIdentifier] ✅ Instant match via loopback at {elapsed:.1f}s!")
+                            return track_info, None
+                    return None, last_best_wav
         except Exception as e:
-            print(f"[MusicIdentifier] Loopback init note: {e}")
-            lb_stream = None
+            print(f"[MusicIdentifier] Loopback note: {e}")
+        finally:
+            if lb_stream is not None:
+                try:
+                    lb_stream.stop_stream()
+                    lb_stream.close()
+                except Exception:
+                    pass
+            if p is not None:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+            for fpath in temp_files:
+                if fpath != last_best_wav and os.path.exists(fpath):
+                    try:
+                        os.remove(fpath)
+                    except Exception:
+                        pass
 
-    lb_frames: list[bytes] = []
+    # Step 2: Progressive Microphone capture (PC audio silent -> room/phone music)
     mic_chunks: list[np.ndarray] = []
-    last_best_wav: str | None = None
-    temp_files: list[str] = []
-
-    def _read_lb(sec: float) -> bytes:
-        if lb_stream is None:
-            return b""
-        chunk = 1024
-        n_chunks = max(1, int((lb_rate / chunk) * sec))
-        buf = []
-        for _ in range(n_chunks):
-            buf.append(lb_stream.read(chunk, exception_on_overflow=False))
-        return b"".join(buf)
-
-    def _read_mic(sec: float) -> np.ndarray:
-        try:
-            rec = sd.rec(int(sec * 44100), samplerate=44100, channels=1, dtype="float32")
-            sd.wait()
-            return rec.reshape(-1)
-        except Exception:
-            return np.zeros(0, dtype="float32")
-
+    mic_temps: list[str] = []
     try:
         elapsed = 0.0
         for idx, sec in enumerate(slices):
             if sec <= 0.2:
                 continue
             elapsed += sec
-            if player and idx == 0:
-                player.write_log(f"[Music] 🎵 Listening & fingerprinting ({elapsed:.1f}s)...")
-            print(f"[MusicIdentifier] 🎧 Capturing slice {idx + 1} ({sec:.1f}s, total {elapsed:.1f}s)...")
+            print(f"[MusicIdentifier] 🎙️ Capturing mic slice {idx + 1} ({sec:.1f}s, total {elapsed:.1f}s)...")
+            rec = sd.rec(int(sec * 44100), samplerate=44100, channels=1, dtype="float32")
+            sd.wait()
+            mic_chunks.append(rec.reshape(-1))
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as cap_pool:
-                f_lb = cap_pool.submit(_read_lb, sec)
-                f_mic = cap_pool.submit(_read_mic, sec)
-                lb_bytes = f_lb.result()
-                mic_arr = f_mic.result()
+            full_mic = np.concatenate(mic_chunks)
+            max_val = float(np.max(np.abs(full_mic))) if full_mic.size else 0.0
+            scaled = full_mic
+            if max_val > 0.0001:
+                boost = min(20.0, 0.85 / max_val)
+                scaled = np.clip(full_mic * boost, -1.0, 1.0)
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                mic_wav = tf.name
+            sf.write(mic_wav, scaled, 44100, subtype="PCM_16")
+            mic_temps.append(mic_wav)
+            last_best_wav = mic_wav
 
-            if lb_bytes:
-                lb_frames.append(lb_bytes)
-            if mic_arr.size:
-                mic_chunks.append(mic_arr)
-
-            # Build cumulative candidates ordered by signal strength
-            candidates: list[tuple[str, str]] = []
-            if lb_frames:
-                raw_lb = b"".join(lb_frames)
-                arr_lb = np.frombuffer(raw_lb, dtype=np.int16)
-                if lb_channels > 1 and arr_lb.size >= lb_channels:
-                    arr_lb = arr_lb.reshape(-1, lb_channels).mean(axis=1).astype(np.int16)
-                lb_rms = float(np.sqrt(np.mean(arr_lb.astype(np.float32) ** 2))) if arr_lb.size else 0.0
-                if lb_rms > 25.0:
-                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
-                        lb_wav = tf.name
-                    sf.write(lb_wav, arr_lb, lb_rate, subtype="PCM_16")
-                    temp_files.append(lb_wav)
-                    candidates.append(("loopback", lb_wav))
-
-            if mic_chunks:
-                full_mic = np.concatenate(mic_chunks)
-                mic_rms = float(np.sqrt(np.mean(full_mic ** 2))) if full_mic.size else 0.0
-                if mic_rms > 0.0005:
-                    max_val = float(np.max(np.abs(full_mic)))
-                    scaled = full_mic
-                    if max_val > 0.0001:
-                        boost = min(20.0, 0.85 / max_val)
-                        scaled = np.clip(full_mic * boost, -1.0, 1.0)
-                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
-                        mic_wav = tf.name
-                    sf.write(mic_wav, scaled, 44100, subtype="PCM_16")
-                    temp_files.append(mic_wav)
-                    candidates.append(("mic", mic_wav))
-
-            if candidates:
-                last_best_wav = candidates[0][1]
-
-            for src_name, wav_path in candidates:
-                print(f"[MusicIdentifier] ⚡ Running Shazam ({src_name}, {elapsed:.1f}s)...")
-                track_info = _run_shazam_sync(wav_path)
-                if track_info and track_info.get("title"):
-                    print(f"[MusicIdentifier] ✅ Instant match via {src_name} at {elapsed:.1f}s!")
-                    return track_info, None
-
+            print(f"[MusicIdentifier] ⚡ Running Shazam (mic, {elapsed:.1f}s)...")
+            track_info = _run_shazam_sync(mic_wav)
+            if track_info and track_info.get("title"):
+                print(f"[MusicIdentifier] ✅ Instant match via mic at {elapsed:.1f}s!")
+                return track_info, None
+        return None, last_best_wav
+    except Exception as e:
+        print(f"[MusicIdentifier] Mic capture note: {e}")
         return None, last_best_wav
     finally:
-        if lb_stream is not None:
-            try:
-                lb_stream.stop_stream()
-                lb_stream.close()
-            except Exception:
-                pass
-        if p is not None:
-            try:
-                p.terminate()
-            except Exception:
-                pass
-        for fpath in temp_files:
+        for fpath in mic_temps:
             if fpath != last_best_wav and os.path.exists(fpath):
                 try:
                     os.remove(fpath)
