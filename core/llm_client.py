@@ -25,6 +25,12 @@ from pathlib import Path
 from typing import Callable, Generator
 
 import requests
+from requests.adapters import HTTPAdapter
+
+_HTTP_SESSION = requests.Session()
+_HTTP_ADAPTER = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+_HTTP_SESSION.mount("http://", _HTTP_ADAPTER)
+_HTTP_SESSION.mount("https://", _HTTP_ADAPTER)
 
 # Matches a sentence boundary: [.!?] followed by whitespace, or a blank line.
 # Avoids splitting on decimals (3.5) because those have no space after the dot.
@@ -809,21 +815,25 @@ def call_unified(
     if p == "omniroute" and tools:
         tool_hint = (
             "\n\n[ACTIONS & TOOLS]\n"
-            "If the Boss requests an action (opening an app, searching, controlling media, screen diagnostics, code assistance, system actions), respond ONLY with a JSON block:\n"
+            "If the Boss requests an action, respond ONLY with a JSON block:\n"
             '```json\n{"tool": "<name>", "args": {<arguments>}}\n```\n'
             "Available tools:\n"
-            "- send_message(platform, receiver, message_text, auto_send): ALWAYS use this tool whenever Boss asks to send or type a message/chat/email to someone on WhatsApp/Telegram/Email (platform='whatsapp', receiver='<contact_name>', message_text='<message>', auto_send=false). Do NOT use open_app for messaging contacts.\n"
-            "- open_app(app_name, text_to_type): opens general desktop applications or websites (e.g. Notepad, Chrome, VS Code, Calculator, Terminal, etc.) and optionally types text_to_type into it\n"
-            "- screen_mind_read(prompt): captures active screen and analyzes errors, terminal logs, code IDEs, or UI layout (like Codex)\n"
-            "- code_helper(action, language, prompt, file_path): writes, fixes, explains, or audits code (actions: 'generate', 'fix', 'explain', 'review')\n"
-            "- web_search(query, mode): searches the live web for facts, OR opens Google Images in browser if user asks to see photos/images/pictures (e.g. mode='image', query='iron man wallpaper')\n"
-            "- youtube_video(query): searches and plays YouTube video\n"
-            "- identify_song(duration, auto_play): listens to music/song playing around or on PC, identifies it via Shazam, and plays it on YouTube. Use when user asks: 'gana sun kar bata', 'which song is this', 'identify song', 'gaana suno aur chalao'.\n"
-            "- weather_report(location): current weather forecast\n"
-            "- media_controller(action): play, pause, next, volume control\n"
+            "- open_camera(): opens live OpenCV camera feed when Boss says 'camera access kar', 'open camera', 'camera khol', 'start camera'\n"
+            "- close_camera(): closes the live camera feed when Boss says 'close camera', 'camera band kar'\n"
+            "- screen_process(angle, prompt): use angle='camera' to inspect what the camera sees ('camera me kya hai', 'what do you see'), or angle='screen' to inspect the display\n"
+            "- identify_song(duration, auto_play): listens to playing music/song via Shazam and plays it on YouTube with its name. Use for 'music find kar', 'find this music', 'gaana sun', 'kaunsa song hai'\n"
+            "- youtube_video(query): searches and plays a video/song on YouTube\n"
+            "- web_search(query, mode): searches Google/live web for current news, facts, prices, scores, or images (mode='image')\n"
+            "- send_message(platform, receiver, message_text, auto_send): sends/types message on WhatsApp/Telegram/Email\n"
+            "- open_app(app_name, text_to_type): opens desktop apps or websites (Notepad, Chrome, VS Code, etc.)\n"
+            "- screen_mind_read(prompt): analyzes active screen errors, code, or UI\n"
+            "- code_helper(action, language, prompt, file_path): Codex-level code generation, bug fixes, or review ('generate'|'fix'|'explain'|'review')\n"
+            "- weather_report(location): live weather forecast\n"
+            "- media_controller(action): play, pause, next, previous, volume\n"
             "- computer_control(action): volume, mute, sleep, lock, shutdown, screenshot\n"
-            "- dev_agent(task): autonomous developer agent for project debugging and scaffolding\n"
-            "Otherwise, for general questions, conversation, or conceptual discussions, answer directly in character as Ultron without JSON."
+            "- dev_agent(task): autonomous coding/debugging agent\n"
+            "Otherwise, answer directly with ChatGPT/Claude/Codex-grade accuracy in crisp, structured prose (no JSON). "
+            "IMPORTANT: ONLY emit JSON when Boss clearly asks to perform an action; NEVER guess a random tool for unclear speech or general questions."
         )
         for msg in messages:
             if msg.get("role") == "system":
@@ -833,26 +843,91 @@ def call_unified(
     payload = {
         "model": m,
         "messages": messages,
-        "temperature": 0.7,
+        "temperature": 0.45,
     }
+    if p == "omniroute":
+        payload["max_tokens"] = 520
     if tools and p != "omniroute":
         payload["tools"] = _format_tools_for_openai(tools)
         payload["tool_choice"] = "auto"
 
-    # Try the requested model first, then auto-fallback across robust models if rate-limited / unavailable
+    # Try the requested model first, then auto-fallback across distinct models
     fallback_models = [m]
     if p == "omniroute":
-        for cand in ["ddgw/claude-haiku-4-5", "ddgw/tinfoil/gpt-oss-120b", "ddgw/mistral-small-2603", "ddgw/gpt-5.4-mini"]:
+        for cand in ["ddgw/mistral-small-2603", "ddgw/claude-haiku-4-5", "ddgw/gpt-5.4-mini"]:
             if cand not in fallback_models:
                 fallback_models.append(cand)
+
+    def _knowledge_fallback(user_text: str) -> dict | None:
+        q = (user_text or "").strip()
+        if not q or len(q) < 8:
+            return None
+        low_q = q.lower()
+        # Never dump web snippets for short fragments or Hinglish/English voice commands
+        if len(q.split()) < 3 or any(
+            w in low_q
+            for w in (
+                "karo", "kar ", "karna", "sun", "sunkar", "play ", "open ",
+                "close ", "band ", "khol", "shazam", "camera", "ultron",
+            )
+        ):
+            return None
+        # Only run DuckDuckGo fallback for explicit factual questions, never random overheard phrases
+        _is_question = (
+            "?" in q
+            or any(
+                low_q.startswith(p) or f" {p}" in low_q
+                for p in (
+                    "what is", "what are", "who is", "who was", "where is",
+                    "when did", "when was", "why is", "how to", "how does",
+                    "explain ", "define ", "tell me about", "kya hai", "kaun hai",
+                )
+            )
+        )
+        if not _is_question:
+            return None
+        # 1. Local Ollama if running on localhost:11434 (fast, zero rate limits)
+        try:
+            tags = _HTTP_SESSION.get("http://localhost:11434/api/tags", timeout=0.4)
+            if tags.status_code == 200 and tags.json().get("models"):
+                local_m = tags.json()["models"][0].get("name")
+                if local_m:
+                    oresp = _HTTP_SESSION.post(
+                        "http://localhost:11434/api/chat",
+                        json={"model": local_m, "messages": messages, "stream": False},
+                        timeout=min(timeout, 15),
+                    )
+                    if oresp.status_code == 200:
+                        oc = (oresp.json().get("message", {}).get("content") or "").strip()
+                        if oc:
+                            return {"content": oc, "tool_calls": []}
+        except Exception:
+            pass
+
+        # 2. Live DuckDuckGo + Wikipedia knowledge fallback (never crashes on 429)
+        try:
+            from actions.web_search import _ddg_search
+            hits = _ddg_search(q, max_results=3)
+            if hits:
+                snippets = [h.get("snippet", "").strip() for h in hits if h.get("snippet")]
+                if snippets:
+                    ans = " ".join(snippets[:2])
+                    if len(ans) > 320:
+                        ans = ans[:317].rsplit(" ", 1)[0] + "..."
+                    return {"content": ans, "tool_calls": []}
+        except Exception:
+            pass
+        return None
 
     last_err = None
     for attempt_model in fallback_models:
         payload["model"] = attempt_model
         try:
-            resp = requests.post(endpoint, headers=headers, json=payload, timeout=timeout)
+            resp = _HTTP_SESSION.post(endpoint, headers=headers, json=payload, timeout=timeout)
             if resp.status_code in (429, 502, 503) and attempt_model != fallback_models[-1]:
-                print(f"[LLM] Model {attempt_model} returned {resp.status_code}, falling back to next candidate...")
+                print(f"[LLM] Model {attempt_model} returned {resp.status_code}, backing off & trying next...")
+                if resp.status_code == 429:
+                    time.sleep(0.55)
                 continue
             resp.raise_for_status()
             res_json = resp.json()
@@ -912,6 +987,11 @@ def call_unified(
             if attempt_model != fallback_models[-1]:
                 print(f"[LLM] Error with {attempt_model}: {e}. Retrying next model...")
                 continue
+            user_q = next((msg.get("content", "") for msg in reversed(messages) if msg.get("role") == "user"), "")
+            kb_res = _knowledge_fallback(user_q)
+            if kb_res is not None:
+                print(f"[LLM] Served live knowledge fallback after {p} error ({e}).")
+                return kb_res
             print(f"[LLM] {p} call failed at {endpoint}: {e}")
             raise last_err
 

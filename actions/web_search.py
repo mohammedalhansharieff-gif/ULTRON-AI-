@@ -16,6 +16,12 @@ _quota_lock          = threading.Lock()
 
 
 def _gemini_available() -> bool:
+    try:
+        key = (_get_api_key() or "").strip()
+        if not key.startswith("AIza"):
+            return False
+    except Exception:
+        return False
     with _quota_lock:
         return time.monotonic() >= _quota_blocked_until
 
@@ -349,10 +355,10 @@ def web_search(
     session_memory=None,
 ) -> str:
     params = parameters or {}
-    query  = params.get("query", "").strip()
-    mode   = params.get("mode",  "search").lower().strip()
-    items  = params.get("items", [])
-    aspect = params.get("aspect", "general").strip() or "general"
+    query  = str(params.get("query") or "").strip()
+    mode   = str(params.get("mode") or "search").lower().strip()
+    items  = params.get("items") or []
+    aspect = str(params.get("aspect") or "general").strip() or "general"
 
     if not query and not items:
         return "Please provide a search query."

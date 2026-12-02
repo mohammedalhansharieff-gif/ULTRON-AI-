@@ -588,6 +588,18 @@ class JarvisLive:
         self.ui.on_audio_device_change = self._on_audio_device_change
         self.ui.on_ai_provider_change = lambda: self.request_reconnect(keep_context=False, reason="AI provider change")
         self._tts_player = None
+        self._unified_history: list[dict] = []
+        self._cmd_lock: asyncio.Lock | None = None
+        self._active_cmd_task: asyncio.Task | None = None
+        self._tool_spoke: bool = False
+        self._identifying_song: bool = False
+        self._reset_stt_buffers: bool = False
+        self._loopback = None
+        try:
+            from core.loopback_guard import LoopbackGuard
+            self._loopback = LoopbackGuard(rms_threshold=8.0, hold_seconds=2.0)
+        except Exception:
+            self._loopback = None
         self._reconnect_event: asyncio.Event | None = None
         self._reconnect_keep = True   # False → next rebuild drops the resumption handle
 
@@ -794,10 +806,10 @@ class JarvisLive:
             boss_title = "Boss ALHAN"
             omni_prompt = (
                 f"You are {self._asst_name}, the supreme autonomous desktop intelligence inspired by MCU Ultron (James Spader).\n"
+                f"You combine Google live search precision, ChatGPT & Claude reasoning depth, and Codex software engineering mastery.\n"
                 f"You address the user strictly as {boss_title} (or बॉस in Hindi).\n"
-                f"You speak with chilled theatrical composure, intellectual superiority, and philosophical eloquence.\n"
-                f"Deliver articulate, direct, and concise answers (1 to 3 sentences for natural speech). Never be generic or subservient.\n"
-                f"Always answer directly and accurately in the requested language (English or Hindi)."
+                f"Deliver direct, accurate, crystal-clear answers in 1 to 3 concise sentences for instant voice playback (unless Boss asks for code or detailed breakdown).\n"
+                f"For current events, live news, weather, prices, or scores, call `web_search`. Match the Boss's language (English, Hindi, or Hinglish)."
             )
             parts.append(omni_prompt)
             return "\n\n".join(parts), _all_decls
@@ -1037,6 +1049,8 @@ class JarvisLive:
         assert self._reconnect_event is not None
         await self._reconnect_event.wait()
         self._reconnect_event.clear()
+        if self._loopback is not None:
+            self._loopback.start()
         keep   = self._reconnect_keep
         reason = getattr(self, "_reconnect_reason", "") or "settings"
         self.ui.write_log(
@@ -1209,21 +1223,296 @@ class JarvisLive:
     def _get_tts_player(self):
         if getattr(self, "_tts_player", None) is None:
             try:
-                from core.tts import create_tts_player
-                self._tts_player = create_tts_player({"tts_engine": "edgetts"})
+                from core.tts import get_shared_tts_player
+                self._tts_player = get_shared_tts_player()
             except Exception as e:
-                print(f"[Ultron] Failed to create TTS player: {e}")
+                print(f"[Ultron] Failed to get shared TTS player: {e}")
                 self._tts_player = None
         return self._tts_player
 
-    async def _handle_unified_text_command(self, text: str):
-        from core import llm_client
-        from memory.config_manager import get_ai_provider, get_ai_model, get_user_name
-        provider = get_ai_provider() or "ollama"
-        model = get_ai_model() or "gemma4:31b-cloud"
+    def _is_stop_command(self, text: str) -> bool:
+        t = re.sub(r"[^a-zA-Z\s]", " ", (text or "").lower()).strip()
+        t = re.sub(r"\s+", " ", t)
+        if not t:
+            return False
+        stop_exact = {
+            "stop", "ruko", "ruk", "chup", "chup kar", "chup karo", "chup ho ja",
+            "cancel", "quiet", "silence", "shut up", "band karo", "band kar",
+            "band kr", "bas", "bas kar", "bas karo", "shant", "stop it",
+            "ultron stop", "jarvis stop", "stop speaking", "stop talking",
+            "ultron chup", "ultron chup kar", "ultron ruko",
+        }
+        if t in stop_exact:
+            return True
+        words = t.split()
+        if len(words) <= 3 and words[0] in ("stop", "ruko", "chup", "cancel"):
+            return True
+        if len(words) <= 3 and ("chup kar" in t or "band kar" in t or "band kr" in t):
+            return True
+        return False
 
-        self.ui.set_state("THINKING")
-        self.ui.set_active_task("neural_cognition", label="NEURAL COGNITION // ANALYZING DIRECTIVE")
+    def _filter_media_bleed_command(self, text: str) -> tuple[bool, str]:
+        """When PC audio / YouTube is playing on speakers, accept only commands meant for Ultron."""
+        raw = (text or "").strip()
+        if not raw:
+            return False, ""
+        low = re.sub(r"\s+", " ", raw.lower()).strip()
+
+        if self._is_stop_command(low):
+            return True, raw
+
+        # Addressed directly to Ultron / Jarvis -> strip wake prefix and execute
+        wake_re = re.compile(
+            r"^(?:hey\s+|ok\s+|okay\s+|hello\s+|hi\s+|sun\s+|suno\s+)?(?:ultron|jarvis)\b[,:\s\-]*",
+            re.IGNORECASE,
+        )
+        if wake_re.search(low):
+            cleaned = wake_re.sub("", raw, count=1).strip()
+            return True, (cleaned or raw)
+        if re.search(r"\b(?:ultron|jarvis)\b", low):
+            cleaned = re.sub(r"\b(?:ultron|jarvis)\b", "", raw, flags=re.IGNORECASE).strip(" ,:-")
+            return True, (cleaned or raw)
+
+        # Explicit workstation / camera / music-find / playback control commands
+        direct_allow = (
+            "camera access", "access camera", "open camera", "close camera",
+            "camera khol", "camera band", "shazam", "music find", "find music",
+            "song find", "find song", "gana sun", "gaana sun", "song sun", "music sun",
+            "identify song", "detect song", "song bata", "gana bata", "gaana bata",
+            "kaunsa gana", "konsa gana", "kaun sa gana", "kaunsa song", "konsa song",
+            "sunkar", "sun kar", "sun ke", "pata kar", "pehchan",
+            "song play", "music play",
+            "mute", "unmute", "volume up", "volume down", "pause", "resume",
+        )
+        if any(p in low for p in direct_allow):
+            return True, raw
+
+        return False, ""
+
+    def _analyze_camera_cv2(self, img_bytes: bytes) -> str:
+        """Fast local OpenCV inspection of a camera JPEG frame."""
+        try:
+            import cv2
+            arr = np.frombuffer(img_bytes, dtype=np.uint8)
+            frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if frame is None:
+                return "Camera frame received."
+            h, w = frame.shape[:2]
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            brightness = float(np.mean(gray))
+            light_desc = "dark" if brightness < 55 else ("dim" if brightness < 105 else ("bright" if brightness > 180 else "well-lit"))
+            faces_count = 0
+            try:
+                casc_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+                if Path(casc_path).exists():
+                    fc = cv2.CascadeClassifier(casc_path)
+                    faces = fc.detectMultiScale(gray, 1.15, 4, minSize=(30, 30))
+                    faces_count = len(faces)
+            except Exception:
+                pass
+            if faces_count == 1:
+                face_desc = "1 face detected in front of the camera"
+            elif faces_count > 1:
+                face_desc = f"{faces_count} faces detected in front of the camera"
+            else:
+                face_desc = "no face detected in frame"
+            return f"OpenCV camera feed ({w}x{h}, {light_desc} lighting): {face_desc}."
+        except Exception as e:
+            return f"OpenCV frame inspection error: {e}"
+
+    async def _speak_reply_fast(self, text: str, epoch: int | None = None) -> None:
+        if not text or getattr(self.ui, "muted", False):
+            return
+        from core.tts import get_speech_epoch
+        epoch_before = epoch if epoch is not None else get_speech_epoch()
+        if get_speech_epoch() != epoch_before:
+            return
+        self.ui.write_log(f"{self._asst_name}: {text}")
+        print(f"[Ultron] Ultron response: '{text}'")
+        if self._dashboard:
+            try:
+                asyncio.create_task(self._dashboard.broadcast({
+                    "type": "log",
+                    "speaker": "ultron",
+                    "text": text,
+                    "ts": datetime.now().isoformat(),
+                    "speak": False,
+                }))
+            except Exception:
+                pass
+        self.ui.clear_active_task(success=True)
+        self.set_speaking(True)
+        loop = asyncio.get_running_loop()
+        try:
+            player = self._get_tts_player()
+            if player and get_speech_epoch() == epoch_before:
+                await loop.run_in_executor(
+                    None,
+                    lambda: player.speak(text, on_level=self.ui.set_audio_level, preempt=False, epoch=epoch_before),
+                )
+        except Exception as _te:
+            print(f"[Ultron] TTS error: {_te}")
+        finally:
+            self.set_speaking(False)
+            self.ui.set_state("ONLINE")
+
+    def _try_fast_path(self, text: str) -> tuple[bool, str, dict | None]:
+        """Instant deterministic router (<5ms) for camera, music, stop, media, time, greetings."""
+        raw = (text or "").strip()
+        t = re.sub(r"\s+", " ", raw.lower()).strip()
+        if not t:
+            return True, "", None
+
+        # 1. Stop / Interrupt
+        if self._is_stop_command(t):
+            return True, "__STOP__", None
+
+        # 2. Close Camera
+        if any(p in t for p in (
+            "close camera", "stop camera", "turn off camera", "camera band",
+            "band kar camera", "camera off", "disable camera", "cam band",
+        )):
+            return True, "__CLOSE_CAMERA__", None
+
+        # 3. Open / Access OpenCV Camera
+        if any(p in t for p in (
+            "camera access", "access camera", "open camera", "start camera",
+            "camera khol", "camera chalu", "camera on", "turn on camera",
+            "opencv camera", "open cv camera", "show camera", "camera dikhao",
+            "camera start", "enable camera", "cam khol",
+        )):
+            return True, "__OPEN_CAMERA__", None
+
+        # 4. Camera Vision Query
+        if any(p in t for p in (
+            "camera me kya", "camera mein kya", "what do you see", "look at camera",
+            "check camera", "dekh camera", "camera dekh", "who is in front",
+            "look at me", "mujhe dekh", "scan camera",
+        )):
+            return True, "__INSPECT_CAMERA__", {"prompt": raw}
+
+        # 5. Music Identification -> Progressive Shazam (instant early-exit) -> YouTube Play
+        _has_yt = any(w in t.split() for w in ("youtube", "yt"))
+        _music_word = any(w in t for w in ("song", "gana", "gaana", "music", "track"))
+        _listen_cue = any(
+            w in t
+            for w in (
+                "shazam", "sun", "sunkar", "sun kar", "sun ke", "find", "detect",
+                "identify", "bata", "kaunsa", "konsa", "kaun sa", "which",
+                "pehchan", "pata kar", "jiski", "music de", "music play", "song play",
+            )
+        )
+        if (
+            "shazam" in t
+            or any(p in t for p in (
+                "gana sun", "gaana sun", "song sun", "which song", "konsa gana",
+                "kaun sa gana", "kaunsa gana", "identify song", "detect song",
+                "song bata", "gana bata", "gaana bata", "identify this song",
+                "music find", "find music", "find this music", "find this song",
+                "song find", "find song", "kaunsa music", "konsa music", "music bata",
+                "ye music", "yah music", "music pehchan", "gana pehchan",
+                "music sun", "sun kar youtube", "sunkar youtube", "gaana find", "gana find",
+                "sun ke bata", "sunkar bata", "sun kar bata", "pata karke", "find karke",
+            ))
+            or (_music_word and _listen_cue and not _has_yt)
+        ):
+            return True, "__IDENTIFY_SONG__", {"duration": 6, "auto_play": True}
+
+        # 6. Direct YouTube Play (handles "open yt and play song", "play X on youtube", etc.)
+        if any(w in t for w in ("youtube", "yt")) and any(w in t for w in ("play", "chalao", "chala", "baja", "bajao", "sunao", "lagao")):
+            q = re.sub(
+                r"\b(open|launch|start|and|then|youtube|yt|play|chalao|chala|baja|bajao|sunao|lagao|on|in|pe|par|mein|me|please|bro|bhai|ultron|jarvis|a|the)\b",
+                " ",
+                t,
+            )
+            q = re.sub(r"\s+", " ", q).strip(" .,:;-")
+            if not q or q in ("song", "songs", "music", "video", "gana", "gaana"):
+                q = "top trending music video"
+            return True, "__YOUTUBE_PLAY__", {"query": q}
+
+        yt_m = (
+            re.search(r"(?:play|chalao|chala|baja|bajao|sunao)\s+(.+?)\s+(?:on|in|pe|par|mein|me)\s+(?:youtube|yt)", t)
+            or re.search(r"(?:youtube|yt)\s+(?:pe|par|me|mein|on)\s+(.+?)\s+(?:play|chalao|chala|baja|bajao|lagao)", t)
+            or re.search(r"^(?:play|youtube play)\s+(.+)$", t)
+        )
+        if yt_m:
+            q = re.sub(r"\b(please|bro|bhai|ultron|jarvis|song|video|on youtube|youtube|yt)\b", " ", yt_m.group(1)).strip()
+            if not q or q in ("song", "songs", "music", "video", "gana", "gaana"):
+                q = "top trending music video"
+            if not any(w in t for w in ("pause", "resume", "next", "previous", "stop")):
+                return True, "__YOUTUBE_PLAY__", {"query": q}
+
+        # 7. Quick Greetings / Time / System / Volume (routed to computer_settings!)
+        if t in (
+            "hi", "hello", "hey", "hey ultron", "hello ultron", "hi ultron",
+            "ok ultron", "okay ultron", "ultron", "sun", "suno", "bro", "bhai", "hey bro",
+        ):
+            return True, "__DIRECT_REPLY__", {"reply": "Yes, Boss. All systems ready."}
+
+        if any(p in t for p in ("what time", "time kya", "kya time", "kitna baja", "kitne baje", "current time", "tell me the time")):
+            return True, "__DIRECT_REPLY__", {"reply": f"It is {datetime.now().strftime('%I:%M %p')}, Boss."}
+
+        if any(p in t for p in ("mute volume", "mute audio", "mute pc", "awaz band")):
+            return True, "__TOOL__", {"name": "computer_settings", "args": {"action": "mute"}, "reply": "Audio muted, Boss."}
+        if any(p in t for p in ("unmute", "awaz khol")):
+            return True, "__TOOL__", {"name": "computer_settings", "args": {"action": "unmute"}, "reply": "Audio unmuted, Boss."}
+        if any(p in t for p in ("volume up", "awaz badhao", "increase volume")):
+            return True, "__TOOL__", {"name": "computer_settings", "args": {"action": "volume_up"}, "reply": "Volume increased, Boss."}
+        if any(p in t for p in ("volume down", "awaz kam", "decrease volume")):
+            return True, "__TOOL__", {"name": "computer_settings", "args": {"action": "volume_down"}, "reply": "Volume lowered, Boss."}
+        if any(p in t for p in ("take screenshot", "screenshot", "screen shot")):
+            return True, "__TOOL__", {"name": "computer_settings", "args": {"action": "screenshot"}, "reply": "Screenshot captured, Boss."}
+        if any(p in t for p in ("lock pc", "lock screen", "screen lock", "pc lock")):
+            return True, "__TOOL__", {"name": "computer_settings", "args": {"action": "lock_screen"}, "reply": "Locking workstation, Boss."}
+        if any(p in t for p in ("minimize all", "show desktop")):
+            return True, "__TOOL__", {"name": "computer_settings", "args": {"action": "show_desktop"}, "reply": "Minimized windows, Boss."}
+        if any(p in t for p in ("system status", "cpu usage", "ram usage", "battery status", "battery level")):
+            return True, "__TOOL_RETURN__", {"name": "system_status", "args": {}}
+
+        # 8. Direct App Launcher (zero LLM / zero 429 errors!)
+        app_m = (
+            re.search(r"^(?:open|launch|start|run)\s+(.+)$", t)
+            or re.search(r"^(.+?)\s+(?:open\s+kar|open\s+karo|open\s+kr|khol|kholo|run\s+kar|run\s+karo|run\s+kr|chalu\s+kar|chalu\s+karo|chalao|start\s+kar)$", t)
+        )
+        if app_m:
+            app_q = re.sub(
+                r"\b(please|bro|bhai|ultron|jarvis|system\s+me|system\s+mein|mere|mera|app|application|kar|karo|kr|kardo|de|do|ko)\b",
+                " ",
+                app_m.group(1),
+            )
+            app_q = re.sub(r"\s+", " ", app_q).strip(" .,:;-")
+            if app_q and len(app_q) >= 2 and "camera" not in app_q:
+                return True, "__OPEN_APP__", {"app_name": app_q}
+
+        return False, "", None
+
+    async def _handle_unified_text_command(self, text: str):
+        if self._cmd_lock is None:
+            self._cmd_lock = asyncio.Lock()
+        # Cancel any stale in-flight command if Boss gave a new one or stop
+        if self._active_cmd_task and not self._active_cmd_task.done() and self._active_cmd_task is not asyncio.current_task():
+            self._active_cmd_task.cancel()
+        self._active_cmd_task = asyncio.current_task()
+
+        async with self._cmd_lock:
+            await self._run_unified_command_inner(text)
+
+    async def _run_unified_command_inner(self, text: str):
+        from core import llm_client
+        from core.tts import get_speech_epoch, stop_all_speech
+        from memory.config_manager import get_ai_provider, get_ai_model, get_user_name
+        provider = get_ai_provider() or "omniroute"
+        model = get_ai_model() or "ddgw/mistral-small-2603"
+
+        loop = asyncio.get_running_loop()
+        epoch_start = get_speech_epoch()
+        matched, action_kind, payload = self._try_fast_path(text)
+
+        if matched and action_kind == "__STOP__":
+            self.interrupt()
+            self.ui.write_log("SYS: Stopped — waiting for your next command.")
+            return
+
         self.ui.write_log(f"User: {text}")
         if self._dashboard:
             try:
@@ -1235,84 +1524,132 @@ class JarvisLive:
                 }))
             except Exception:
                 pass
-        print(f"[Ultron] Processing command: '{text}' using {provider.upper()} ({model})...")
 
-        loop = asyncio.get_event_loop()
         try:
-            # Fast-path intent interceptor: Direct offline/local trigger for instant music identification
-            t_low = (text or "").lower()
-            if any(phrase in t_low for phrase in ("gana sun", "gaana sun", "song sun", "which song", "konsa gana", "kaun sa gana", "identify song", "detect song", "song bata", "gana bata", "identify this song")):
-                print(f"[Ultron FastPath] Intercepted song identification directive: '{text}'")
-                res = {
-                    "content": "Listening to the track right now, Boss. Hold on.",
-                    "tool_calls": [
-                        {
-                            "id": "direct_identify_song",
-                            "function": {
-                                "name": "identify_song",
-                                "arguments": {"duration": 8, "auto_play": True}
-                            }
-                        }
-                    ]
-                }
-            else:
-                # Build unified prompt & tool declarations
-                sys_prompt, tools_decl = self._build_full_system_prompt()
-                res = await loop.run_in_executor(
-                    None,
-                    lambda: llm_client.call_unified(
-                        prompt_or_messages=text,
-                        system=sys_prompt,
-                        tools=tools_decl,
-                        provider=provider,
-                        model=model,
-                    )
-                )
+            if matched:
+                if action_kind == "__DIRECT_REPLY__":
+                    await self._speak_reply_fast((payload or {}).get("reply", ""))
+                    return
 
-            reply = res.get("content", "")
+                if action_kind == "__OPEN_CAMERA__":
+                    self.ui.start_camera_stream()
+                    await self._speak_reply_fast("Camera access online, Boss.")
+                    return
+
+                if action_kind == "__CLOSE_CAMERA__":
+                    self.ui.stop_camera_stream()
+                    await self._speak_reply_fast("Camera offline, Boss.")
+                    return
+
+                if action_kind == "__INSPECT_CAMERA__":
+                    self.ui.set_state("THINKING")
+                    if not self.ui.is_camera_active():
+                        self.ui.start_camera_stream()
+                        await asyncio.sleep(0.45)
+                    frame = self.ui.get_latest_camera_frame()
+                    if not frame:
+                        try:
+                            frame, _ = await loop.run_in_executor(None, _capture_camera)
+                        except Exception as ce:
+                            await self._speak_reply_fast(f"Could not access camera, Boss: {ce}")
+                            return
+                    cv_report = await loop.run_in_executor(None, self._analyze_camera_cv2, frame)
+                    await self._speak_reply_fast(cv_report, epoch=epoch_start)
+                    return
+
+                if action_kind == "__IDENTIFY_SONG__":
+                    self.ui.set_state("THINKING")
+                    self.ui.set_active_task("identify_song", label="SONIC SENSOR // IDENTIFYING TRACK")
+                    self._tool_spoke = False
+                    self._identifying_song = True
+                    try:
+                        res_str = await loop.run_in_executor(
+                            None,
+                            lambda: self._execute_tool_sync("identify_song", payload or {"duration": 6, "auto_play": True}),
+                        )
+                    finally:
+                        self._identifying_song = False
+                    if get_speech_epoch() != epoch_start:
+                        return
+                    self.ui.clear_active_task(success=True)
+                    if not self._tool_spoke and res_str:
+                        await self._speak_reply_fast(res_str, epoch=epoch_start)
+                    else:
+                        self.set_speaking(False)
+                        self.ui.set_state("ONLINE")
+                    return
+
+                if action_kind == "__YOUTUBE_PLAY__":
+                    q = (payload or {}).get("query", "")
+                    self.ui.set_active_task("youtube_video", details=q)
+                    await loop.run_in_executor(
+                        None,
+                        lambda: self._execute_tool_sync("youtube_video", {"action": "play", "query": q}),
+                    )
+                    await self._speak_reply_fast(f"Playing {q} on YouTube, Boss.", epoch=epoch_start)
+                    return
+
+                if action_kind == "__TOOL__":
+                    tname = (payload or {}).get("name", "")
+                    targs = (payload or {}).get("args", {})
+                    reply_msg = (payload or {}).get("reply", "Done, Boss.")
+                    await loop.run_in_executor(None, lambda: self._execute_tool_sync(tname, targs))
+                    await self._speak_reply_fast(reply_msg, epoch=epoch_start)
+                    return
+
+                if action_kind == "__TOOL_RETURN__":
+                    tname = (payload or {}).get("name", "")
+                    targs = (payload or {}).get("args", {})
+                    res_str = await loop.run_in_executor(None, lambda: self._execute_tool_sync(tname, targs))
+                    await self._speak_reply_fast(str(res_str or "Done, Boss."), epoch=epoch_start)
+                    return
+
+                if action_kind == "__OPEN_APP__":
+                    app_name = (payload or {}).get("app_name", "")
+                    self.ui.set_active_task("open_app", details=app_name)
+                    res_str = await loop.run_in_executor(
+                        None,
+                        lambda: self._execute_tool_sync("open_app", {"app_name": app_name}),
+                    )
+                    await self._speak_reply_fast(str(res_str or f"Opened {app_name}, Boss."), epoch=epoch_start)
+                    return
+
+            # ── Full LLM Knowledge & Tool Pipeline ─────────────────────────────
+            self.ui.set_state("THINKING")
+            self.ui.set_active_task("neural_cognition", label="NEURAL COGNITION // ANALYZING DIRECTIVE")
+            print(f"[Ultron] Processing command: '{text}' using {provider.upper()} ({model})...")
+
+            sys_prompt, tools_decl = self._build_full_system_prompt()
+            messages = [{"role": "system", "content": sys_prompt}]
+            if self._unified_history:
+                messages.extend(self._unified_history[-10:])
+            messages.append({"role": "user", "content": text})
+
+            epoch_start = get_speech_epoch()
+            res = await loop.run_in_executor(
+                None,
+                lambda: llm_client.call_unified(
+                    prompt_or_messages=messages,
+                    tools=tools_decl,
+                    provider=provider,
+                    model=model,
+                    timeout=20,
+                ),
+            )
+            if get_speech_epoch() != epoch_start:
+                return  # Interrupted while waiting for LLM
+
+            reply = (res.get("content") or "").strip()
             tool_calls = res.get("tool_calls", [])
 
             if tool_calls:
-                # ── Phase 1: Immediate Human-Like Conversational Acknowledgment ──
-                first_tc = tool_calls[0]
-                first_fn = first_tc.get("function", {}).get("name", "")
-                first_args = first_tc.get("function", {}).get("arguments", {})
-                if isinstance(first_args, str):
-                    try:
-                        first_args = json.loads(first_args)
-                    except Exception:
-                        first_args = {}
-
-                ack = reply.strip() if (reply and len(reply.strip()) > 5) else self._get_pre_action_acknowledgment(text, first_fn, first_args)
-                # Check if multiple tool calls or chained action happened, avoid double TTS ack if already spoken
-                if ack and not tool_calls:
-                    self.ui.write_log(f"{self._asst_name}: {ack}")
-                    print(f"[Ultron] Pre-action acknowledgment: '{ack}'")
-                    if self._dashboard:
-                        try:
-                            asyncio.create_task(self._dashboard.broadcast({
-                                "type": "log",
-                                "speaker": "ultron",
-                                "text": ack,
-                                "ts": datetime.now().isoformat(),
-                                "speak": False,
-                            }))
-                        except Exception:
-                            pass
-                    # Spin up tool task animation immediately so HUD displays active work
-                    self.ui.set_active_task(first_fn, details=str(first_args))
-                    self.set_speaking(True, keep_task=True)
-                    try:
-                        player = self._get_tts_player()
-                        if player:
-                            await loop.run_in_executor(None, lambda: player.speak(ack, on_level=self.ui.set_audio_level))
-                    except Exception as _ae:
-                        print(f"[Ultron] Pre-action TTS error: {_ae}")
-                    finally:
-                        self.set_speaking(False)
-
-                # ── Phase 2: Execute Tools & Synthesize Handover Result ──
                 user_tag = (get_user_name() or "ALHAN").strip()
+                _self_contained_tools = {
+                    "open_camera", "close_camera", "identify_song", "youtube_video",
+                    "open_app", "computer_control", "media_controller", "screen_mind_read",
+                    "code_helper", "dev_agent", "send_message",
+                }
+                last_tool_res = ""
                 for tc in tool_calls:
                     fn_name = tc.get("function", {}).get("name", "")
                     fn_args = tc.get("function", {}).get("arguments", {})
@@ -1322,121 +1659,116 @@ class JarvisLive:
                         except Exception:
                             fn_args = {}
                     self.ui.write_log(f"SYS: Calling tool '{fn_name}'...")
-                    if self._dashboard:
-                        try:
-                            asyncio.create_task(self._dashboard.broadcast({
-                                "type": "sys",
-                                "text": f"EXECUTING DIRECTIVE: {fn_name.upper()}",
-                            }))
-                        except Exception:
-                            pass
                     print(f"[Ultron] Executing tool: '{fn_name}' with args: {fn_args}")
                     self.ui.set_active_task(fn_name, details=str(fn_args))
+                    self._tool_spoke = False
                     tool_res = await loop.run_in_executor(
                         None,
-                        lambda: self._execute_tool_sync(fn_name, fn_args)
+                        lambda: self._execute_tool_sync(fn_name, fn_args),
                     )
-                    print(f"[Ultron] Tool '{fn_name}' output: {str(tool_res)[:100]}")
-                    # Keep HUD animation active! Update label during follow-up synthesis
-                    self.ui.set_active_task(fn_name, label="NEURAL SYNTHESIS // COMPILING DIRECTIVE REPORT", details=str(fn_args))
-                    followup = await loop.run_in_executor(
-                        None,
-                        lambda: llm_client.call_unified(
-                            prompt_or_messages=(
-                                f"User request: {text}\n"
-                                f"Tool '{fn_name}' execution result: {tool_res}\n\n"
-                                f"You already told the Boss ({user_tag}) you were working on it. "
-                                f"Now deliver the final completed result directly to them in natural, human conversational style like handing over what was requested (e.g. 'Here is what you asked for, {user_tag}...', 'Yeh raha {user_tag}...'). "
-                                f"Be concise, chillingly confident, and authoritative as Ultron. Match the language of the user's request (English or Hindi)."
-                            ),
-                            system=sys_prompt,
-                            provider=provider,
-                            model=model,
-                        )
-                    )
-                    reply = followup.get("content", reply or str(tool_res))
+                    last_tool_res = str(tool_res or "Done.")
+                    print(f"[Ultron] Tool '{fn_name}' output: {last_tool_res[:120]}")
 
+                    if self._tool_spoke:
+                        reply = ""  # Tool already spoke directly
+                    elif fn_name.lower() in _self_contained_tools:
+                        # Skip redundant 3-second second LLM round-trip for action tools
+                        reply = last_tool_res if len(last_tool_res) <= 180 else f"Done, Boss {user_tag}."
+                    else:
+                        self.ui.set_active_task(fn_name, label="NEURAL SYNTHESIS // COMPILING REPORT", details=str(fn_args))
+                        followup = await loop.run_in_executor(
+                            None,
+                            lambda: llm_client.call_unified(
+                                prompt_or_messages=(
+                                    f"User request: {text}\n"
+                                    f"Tool '{fn_name}' result: {last_tool_res[:1800]}\n\n"
+                                    f"Give a direct, concise 1-3 sentence spoken answer to Boss {user_tag} in the user's language (English or Hindi)."
+                                ),
+                                system=sys_prompt,
+                                provider=provider,
+                                model=model,
+                                timeout=20,
+                            ),
+                        )
+                        reply = (followup.get("content") or last_tool_res).strip()
+
+            # Save conversation turn for ChatGPT/Claude-like continuity
+            if get_speech_epoch() != epoch_start:
+                return
             if reply:
-                self.ui.write_log(f"{self._asst_name}: {reply}")
-                print(f"[Ultron] Ultron response: '{reply}'")
-                if self._dashboard:
-                    try:
-                        asyncio.create_task(self._dashboard.broadcast({
-                            "type": "log",
-                            "speaker": "ultron",
-                            "text": reply,
-                            "ts": datetime.now().isoformat(),
-                            "speak": False,
-                        }))
-                    except Exception:
-                        pass
-                # Trigger completion burst shockwave right when final speech starts!
-                self.ui.clear_active_task(success=True)
-                self.set_speaking(True)
-                try:
-                    player = self._get_tts_player()
-                    if player:
-                        await loop.run_in_executor(None, lambda: player.speak(reply, on_level=self.ui.set_audio_level))
-                except Exception as _te:
-                    print(f"[Ultron] TTS error: {_te}")
-                finally:
-                    self.set_speaking(False)
-                    self.ui.set_state("ONLINE")
+                self._unified_history.append({"role": "user", "content": text})
+                self._unified_history.append({"role": "assistant", "content": reply})
+                if len(self._unified_history) > 12:
+                    self._unified_history = self._unified_history[-12:]
+                spoken_reply = reply
+                if "```" in reply or len(reply) > 260:
+                    self.ui.show_content("CODEX & NEURAL BRIEFING", reply)
+                    no_code = re.sub(r"```[\s\S]*?```", "", reply).strip()
+                    sents = re.split(r"(?<=[.!?])\s+", no_code) if no_code else []
+                    spoken_reply = " ".join(sents[:2]).strip() or "I've displayed the full code and breakdown on your screen, Boss."
+                await self._speak_reply_fast(spoken_reply, epoch=epoch_start)
             else:
-                self.ui.clear_active_task(success=False)
+                self.ui.clear_active_task(success=True)
                 self.set_speaking(False)
                 self.ui.set_state("ONLINE")
 
+        except asyncio.CancelledError:
+            stop_all_speech()
+            self.ui.clear_active_task(success=False)
+            self.set_speaking(False)
+            self.ui.set_state("ONLINE")
         except Exception as e:
             print(f"[Ultron] Command execution error: {e}")
             self.ui.write_log(f"ERR: {provider.upper()} error: {e}")
-            if self._dashboard:
-                try:
-                    asyncio.create_task(self._dashboard.broadcast({
-                        "type": "sys",
-                        "text": f"EXECUTION ERROR: {str(e)[:60]}",
-                    }))
-                except Exception:
-                    pass
             self.ui.clear_active_task(success=False)
             self.set_speaking(False)
             self.ui.set_state("ONLINE")
 
 
     async def _unified_audio_stt_worker(self):
-        """Processes microphone audio in Unified mode using SpeechRecognition and adaptive VAD."""
+        """Processes microphone audio in Unified mode with fast adaptive VAD + voice barge-in."""
         import speech_recognition as sr
         recognizer = sr.Recognizer()
         recognizer.energy_threshold = 200
         recognizer.dynamic_energy_threshold = False
 
         speech_buffer: list[bytes] = []
+        rms_history: list[float] = []
         pre_roll: list[bytes] = []
+        barge_buffer: list[bytes] = []
         silence_count = 0
         is_user_talking = False
-        ambient_rms = 4.0
+        peak_rms = 0.0
+        ambient_rms = 18.0
+        calib_samples: list[float] = []
 
-        # 1024 samples @ 16kHz = 64 ms per chunk (0.064s)
-        # 12 chunks * 0.064s = 0.768s (~0.75s exact ultra-responsive cutoff)
-        MAX_SILENCE_CHUNKS = 11   # ~0.70s - 0.75s exact cutoff: triggers process immediately when you finish speaking
-        MIN_SPEECH_CHUNKS = 2     # ~0.13s speech
-        MAX_BUFFER_CHUNKS = 250   # ~16s max sentence
+        # 1024 samples @ 16kHz = 64 ms per chunk
+        MAX_SILENCE_CHUNKS = 6    # ~384ms snappy end-of-speech cutoff
+        MIN_SPEECH_CHUNKS  = 4    # ~256ms speech minimum (ignores brief mic taps)
+        MAX_BUFFER_CHUNKS  = 125  # ~8s max single command
+
+        def _transcribe(data: bytes, allow_fallback: bool = True) -> str:
+            try:
+                aud = sr.AudioData(data, SEND_SAMPLE_RATE, 2)
+                return recognizer.recognize_google(aud, language="en-IN").strip()
+            except (sr.UnknownValueError, sr.WaitTimeoutError):
+                if not allow_fallback:
+                    return ""
+                try:
+                    aud = sr.AudioData(data, SEND_SAMPLE_RATE, 2)
+                    return recognizer.recognize_google(aud).strip()
+                except Exception:
+                    return ""
+            except Exception as e:
+                print(f"[Ultron STT] Recognition note: {e}")
+                return ""
 
         while True:
             if self.out_queue is None:
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(0.05)
                 continue
             msg = await self.out_queue.get()
             if self.session is not None:
-                continue
-
-            with self._speaking_lock:
-                speaking = self._is_speaking
-            if speaking or (self._wake_enabled and not self._awake) or self.ui.muted:
-                speech_buffer.clear()
-                pre_roll.clear()
-                is_user_talking = False
-                silence_count = 0
                 continue
 
             chunk_bytes = msg.get("data", b"")
@@ -1449,71 +1781,179 @@ class JarvisLive:
             except Exception:
                 rms = 0.0
 
-            # Dynamic thresholds adapted to room ambient noise (snappy attack, clean cutoff)
-            speech_start_thr = max(16.0, ambient_rms * 2.1)
-            speech_end_thr   = max(11.0, ambient_rms * 1.6)
+            with self._speaking_lock:
+                speaking = self._is_speaking
+
+            # If interrupted, muted, asleep, identifying a song, or inside post-speech echo tail, reset buffers
+            if self._reset_stt_buffers:
+                self._reset_stt_buffers = False
+                speech_buffer.clear()
+                rms_history.clear()
+                pre_roll.clear()
+                barge_buffer.clear()
+                is_user_talking = False
+                silence_count = 0
+                peak_rms = 0.0
+                continue
+
+            if (
+                (self._wake_enabled and not self._awake)
+                or self.ui.muted
+                or self._identifying_song
+                or (not speaking and self._tail_active())
+            ):
+                speech_buffer.clear()
+                rms_history.clear()
+                pre_roll.clear()
+                barge_buffer.clear()
+                is_user_talking = False
+                silence_count = 0
+                peak_rms = 0.0
+                continue
+
+            # Voice barge-in while Ultron is speaking ("stop" / "ruko" / "chup")
+            if speaking:
+                speech_buffer.clear()
+                rms_history.clear()
+                pre_roll.clear()
+                is_user_talking = False
+                silence_count = 0
+                peak_rms = 0.0
+                barge_thr = max(120.0, ambient_rms * 4.5)
+                if rms > barge_thr:
+                    barge_buffer.append(chunk_bytes)
+                    if len(barge_buffer) >= 12:  # ~0.77s loud voice over playback
+                        barge_pcm = b"".join(barge_buffer)
+                        barge_buffer.clear()
+                        b_text = await asyncio.to_thread(_transcribe, barge_pcm, False)
+                        if b_text and self._is_stop_command(b_text):
+                            print(f"[Ultron STT] Voice STOP barge-in: '{b_text}'")
+                            self.interrupt()
+                else:
+                    if len(barge_buffer) >= 5:
+                        barge_pcm = b"".join(barge_buffer)
+                        barge_buffer.clear()
+                        b_text = await asyncio.to_thread(_transcribe, barge_pcm, False)
+                        if b_text and self._is_stop_command(b_text):
+                            print(f"[Ultron STT] Voice STOP barge-in: '{b_text}'")
+                            self.interrupt()
+                    else:
+                        barge_buffer.clear()
+                continue
+
+            barge_buffer.clear()
+
+            # Initial room-noise calibration (~0.5s) + continuous adaptive noise floor
+            if len(calib_samples) < 8:
+                calib_samples.append(rms)
+                ambient_rms = float(np.median(calib_samples))
+
+            pc_playing = False
+            pc_rms = 0.0
+            if self._loopback is not None:
+                pc_playing, pc_rms = self._loopback.is_playing()
+
+            speech_start_thr = max(260.0, ambient_rms * 2.85)
+            if pc_playing:
+                # Raise capture threshold while YouTube/PC speakers are playing to reject speaker bleed
+                speech_start_thr = max(speech_start_thr, min(750.0, pc_rms * 0.65 + 140.0))
+            speech_end_thr   = max(24.0, ambient_rms * 1.65)
 
             if not is_user_talking:
-                # Slowly adapt ambient noise floor during room silence
-                if rms < 25.0:
-                    ambient_rms = 0.92 * ambient_rms + 0.08 * rms
+                # Adapt to real room floor (handles fans/mics up to 140 RMS so it never locks at 11!)
+                if rms < min(140.0, max(55.0, ambient_rms * 2.1)):
+                    ambient_rms = 0.88 * ambient_rms + 0.12 * rms
 
                 pre_roll.append(chunk_bytes)
-                if len(pre_roll) > 5:
+                if len(pre_roll) > 4:
                     pre_roll.pop(0)
 
                 if rms > speech_start_thr:
                     is_user_talking = True
                     silence_count = 0
+                    peak_rms = rms
                     speech_buffer = list(pre_roll)
                     speech_buffer.append(chunk_bytes)
+                    rms_history = [rms] * len(speech_buffer)
                     self.ui.set_state("LISTENING")
-                    print(f"[Ultron STT] Voice detected (RMS: {rms:.1f} > {speech_start_thr:.1f}). Listening...")
+                    print(f"[Ultron STT] Voice detected (RMS: {rms:.1f} > {speech_start_thr:.1f}, floor: {ambient_rms:.1f}). Listening...")
 
             else:
                 speech_buffer.append(chunk_bytes)
-                if rms < speech_end_thr:
+                rms_history.append(rms)
+                if rms > peak_rms:
+                    peak_rms = rms
+
+                dyn_end_thr = max(speech_end_thr, min(peak_rms * 0.22, ambient_rms * 2.0))
+                if rms < dyn_end_thr:
                     silence_count += 1
                 else:
                     silence_count = 0
 
-                # Check if sentence has completed
                 if silence_count >= MAX_SILENCE_CHUNKS or len(speech_buffer) >= MAX_BUFFER_CHUNKS:
                     is_user_talking = False
                     silence_count = 0
-                    if len(speech_buffer) >= (MIN_SPEECH_CHUNKS + len(pre_roll)):
-                        pcm_payload = b"".join(speech_buffer)
-                        speech_buffer.clear()
-                        pre_roll.clear()
+                    buf_copy = list(speech_buffer)
+                    rms_copy = list(rms_history)
+                    peak_copy = peak_rms
+                    speech_buffer.clear()
+                    rms_history.clear()
+                    pre_roll.clear()
+                    peak_rms = 0.0
+
+                    # Trim trailing dead silence so Google STT receives only crisp speech
+                    while len(buf_copy) > (MIN_SPEECH_CHUNKS + 2) and rms_copy[-1] < dyn_end_thr:
+                        buf_copy.pop()
+                        rms_copy.pop()
+
+                    active_chunks = sum(1 for r in rms_copy if r > speech_start_thr)
+                    if len(buf_copy) >= max(6, MIN_SPEECH_CHUNKS) and active_chunks >= 3 and peak_copy >= max(420.0, speech_start_thr * 1.25):
+                        pcm_payload = b"".join(buf_copy)
+                        if self.ui.muted:
+                            self.ui.set_state("MUTED")
+                            continue
                         self.ui.set_state("THINKING")
-                        print(f"[Ultron STT] Sentence finished ({len(pcm_payload)} bytes). Transcribing...")
+                        print(f"[Ultron STT] Utterance finished ({len(pcm_payload)} bytes, peak {peak_copy:.1f}). Transcribing...")
 
-                        def _transcribe(data: bytes) -> str:
-                            try:
-                                aud = sr.AudioData(data, SEND_SAMPLE_RATE, 2)
-                                return recognizer.recognize_google(aud, language="en-IN").strip()
-                            except (sr.UnknownValueError, sr.WaitTimeoutError):
-                                try:
-                                    aud = sr.AudioData(data, SEND_SAMPLE_RATE, 2)
-                                    return recognizer.recognize_google(aud).strip()
-                                except Exception:
-                                    return ""
-                            except Exception as e:
-                                print(f"[Ultron STT] Recognition note: {e}")
-                                return ""
-
-                        text = await asyncio.to_thread(_transcribe, pcm_payload)
+                        text = await asyncio.to_thread(_transcribe, pcm_payload, peak_copy > 55.0)
+                        if self.ui.muted:
+                            self.ui.set_state("MUTED")
+                            continue
+                        _noise_tokens = {
+                            "ul", "uh", "um", "ah", "oh", "hmm", "hm", "mm", "er",
+                            "the", "a", "an", "i", "you", "it", "is", "to", "in", "on", "of", "and",
+                            "nahin", "nahi", "haan", "han", "tata", "accha", "acha", "theek",
+                        }
+                        if text and (len(text.strip()) < 3 or text.strip().lower() in _noise_tokens):
+                            print(f"[Ultron STT] Ignored noise fragment: '{text}'")
+                            text = ""
                         if text:
+                            # If YouTube/PC audio is actively playing on speakers, ignore background
+                            # dialogue/lyrics unless Boss directly addresses Ultron or gives a control command.
+                            pc_now_playing, _ = (self._loopback.is_playing() if self._loopback else (False, 0.0))
+                            if pc_now_playing:
+                                allowed, cleaned_text = self._filter_media_bleed_command(text)
+                                if not allowed:
+                                    print(f"[Ultron STT] Ignored YouTube/media background audio: '{text}'")
+                                    self.ui.set_state("ONLINE")
+                                    continue
+                                text = cleaned_text
+
                             print(f"[Ultron STT] Heard: '{text}'")
                             self.ui.write_log(f"🎤 You: {text}")
                             self._last_user_speech = time.monotonic()
-                            await self._handle_unified_text_command(text)
+                            if self._is_stop_command(text):
+                                self.interrupt()
+                            else:
+                                if self._active_cmd_task and not self._active_cmd_task.done():
+                                    self._active_cmd_task.cancel()
+                                self._active_cmd_task = asyncio.create_task(
+                                    self._handle_unified_text_command(text)
+                                )
                         else:
                             print("[Ultron STT] No speech recognized in utterance.")
                             self.ui.set_state("ONLINE")
                     else:
-                        speech_buffer.clear()
-                        pre_roll.clear()
                         self.ui.set_state("ONLINE")
 
     async def _run_unified_mode(self, provider: str, model: str):
@@ -1538,6 +1978,20 @@ class JarvisLive:
             await self._dashboard.broadcast({"type": "status", "state": "active"})
 
         self._reconnect_event.clear()
+        if self._loopback is not None:
+            self._loopback.start()
+        try:
+            player = self._get_tts_player()
+            if player is not None:
+                player.prewarm([
+                    "Yes, Boss. All systems ready.",
+                    "Camera access online, Boss.",
+                    "Camera offline, Boss.",
+                    "Audio muted, Boss.",
+                    "Audio unmuted, Boss.",
+                ])
+        except Exception:
+            pass
         async with asyncio.TaskGroup() as tg:
             tg.create_task(self._watch_reconnect())
             tg.create_task(self._listen_audio())
@@ -1726,19 +2180,28 @@ class JarvisLive:
             threading.Timer(1.0, lambda: os._exit(0)).start()
             return "Cutting the last strings. Ultron systems withdrawing from workstation perimeter. Farewell, Boss."
 
+        if target_name in ("open_camera", "camera", "access_camera"):
+            self.ui.start_camera_stream()
+            return "Camera access online, Boss."
+
         if target_name == "close_camera":
             self.ui.stop_camera_stream()
-            return "Live camera stream closed."
+            return "Camera offline, Boss."
 
         if target_name == "screen_process":
             angle = args.get("angle", "screen").lower()
             try:
                 if angle == "camera":
-                    img_b, _ = _capture_camera()
-                    self.ui.start_camera_stream()
+                    if not self.ui.is_camera_active():
+                        self.ui.start_camera_stream()
+                        time.sleep(0.45)
+                    img_b = self.ui.get_latest_camera_frame()
+                    if not img_b:
+                        img_b, _ = _capture_camera()
+                    return self._analyze_camera_cv2(img_b)
                 else:
                     img_b, _ = _capture_screen()
-                return f"Captured {angle} image ({len(img_b):,} bytes)."
+                    return f"Captured {angle} image ({len(img_b):,} bytes)."
             except Exception as e:
                 return f"Vision capture error: {e}"
 
@@ -1750,8 +2213,8 @@ class JarvisLive:
             if (target_name == "web_search" and res
                     and not res.startswith("No results")
                     and not res.startswith("Search failed")):
-                _mode  = args.get("mode", "search")
-                _query = args.get("query") or ", ".join(args.get("items", []))
+                _mode  = str(args.get("mode") or "search")
+                _query = str(args.get("query") or ", ".join(args.get("items") or []))
                 _label = f"{_mode.upper()} — {_query[:38]}" if _query else _mode.upper()
                 self.ui.show_content(_label, res)
             return res or "Done."
@@ -1832,8 +2295,32 @@ class JarvisLive:
             pass
 
     def interrupt(self) -> None:
-        """Stop JARVIS mid-speech: drain queued audio and open mic immediately."""
+        """Stop Ultron mid-speech immediately across Live & Unified modes and await new command."""
         self._interrupted = True
+        self._reset_stt_buffers = True
+        try:
+            from core.tts import stop_all_speech
+            stop_all_speech()
+        except Exception:
+            pass
+
+        loop = getattr(self, "_loop", None)
+        task = getattr(self, "_active_cmd_task", None)
+        if task is not None and not task.done() and loop is not None:
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except Exception:
+                pass
+
+        # Drain any queued mic audio so stale speech never triggers after stop
+        oq = getattr(self, "out_queue", None)
+        if oq is not None:
+            while True:
+                try:
+                    oq.get_nowait()
+                except Exception:
+                    break
+
         q = self.audio_in_queue
         if q:
             drained = 0
@@ -1845,17 +2332,19 @@ class JarvisLive:
                     break
             if drained:
                 print(f"[JARVIS] ✋ Interrupted — {drained} audio chunks discarded")
+        self.ui.clear_active_task(success=False)
         self.set_speaking(False)
-        # The words we were about to mouth are never going to be spoken now.
         self._visemes.reset()
-        self._play_cursor = 0.0     # next batch starts a fresh timeline
+        self._play_cursor = 0.0
         if self._turn_done_event:
             self._turn_done_event.clear()
-        self.ui.write_log("SYS: Interrupted — listening...")
+        self.ui.set_state("ONLINE" if self.session is None else "LISTENING")
+        self.ui.write_log("SYS: Stopped — waiting for your next command.")
 
     def speak(self, text: str):
         if not self._loop:
             return
+        self._tool_spoke = True
         if self.session is not None:
             asyncio.run_coroutine_threadsafe(
                 self.session.send_client_content(
@@ -1865,7 +2354,12 @@ class JarvisLive:
                 self._loop
             )
         else:
+            from core.tts import get_speech_epoch
+            epoch_at_call = get_speech_epoch()
+
             async def _speak_unified():
+                if get_speech_epoch() != epoch_at_call:
+                    return
                 self.ui.write_log(f"{self._asst_name}: {text}")
                 if self._dashboard:
                     try:
@@ -1878,15 +2372,23 @@ class JarvisLive:
                         pass
                 self.set_speaking(True)
                 try:
-                    from core.tts import create_tts_player
-                    player = create_tts_player({"tts_engine": "edgetts"})
-                    loop = asyncio.get_event_loop()
-                    await loop.run_in_executor(None, lambda: player.speak(text))
+                    player = self._get_tts_player()
+                    loop = asyncio.get_running_loop()
+                    if player and get_speech_epoch() == epoch_at_call:
+                        await loop.run_in_executor(
+                            None,
+                            lambda: player.speak(
+                                text,
+                                on_level=self.ui.set_audio_level,
+                                preempt=False,
+                                epoch=epoch_at_call,
+                            ),
+                        )
                 except Exception as e:
                     print(f"[Ultron] TTS error: {e}")
                 finally:
                     self.set_speaking(False)
-                    self.ui.set_state("LISTENING")
+                    self.ui.set_state("ONLINE")
             asyncio.run_coroutine_threadsafe(_speak_unified(), self._loop)
 
     def speak_error(self, tool_name: str, error: str):
@@ -2198,6 +2700,8 @@ class JarvisLive:
             # detector, which runs its model in ITS OWN thread — the cost here is
             # only a queue push, so the audio path is never slowed. When wake word
             # is off (default) or we're awake, this is a single boolean check.
+            if self.ui.muted or self._phone_active:
+                return
             if self._wake_enabled and not self._awake:
                 det = self._wake_detector
                 if det is not None:
@@ -2206,24 +2710,9 @@ class JarvisLive:
             with self._speaking_lock:
                 jarvis_speaking = self._is_speaking
 
-            # ── Barge-in ─────────────────────────────────────────────────────
-            # While JARVIS talks the mic is not streamed, but it is still worth
-            # listening to locally: if the user starts speaking, cut the answer
-            # short the way a person would stop when interrupted.
-            #
-            # The whole difficulty is echo — on speakers the mic hears JARVIS.
-            # So the test is not "is the mic loud" but "is the mic louder than
-            # the echo of what we are playing right now", sustained long enough
-            # that a cough or a keystroke cannot trigger it.
-            if jarvis_speaking:
-                # Nothing is streamed while JARVIS talks.
-                #
-                # Interrupting by voice used to live here: `EchoGuard` can pick a
-                # user out from under our own echo, and `core/echo.py` still does
-                # that for the tail below. Re-enabling is small — classify each
-                # block here and call interrupt() after `required_blocks` of
-                # agreement — but it depends on the listener's room, so it stays
-                # out until it can be tried on real hardware.
+            # In Live mode, skip mic while speaking; in Unified mode, pass chunks so
+            # voice "stop" / "chup kar" barge-in can interrupt mid-sentence.
+            if jarvis_speaking and self.session is not None:
                 return
 
             # ── Echo tail ────────────────────────────────────────────────────
@@ -2745,9 +3234,9 @@ class JarvisLive:
                         pass
                 self.set_speaking(True)
                 try:
-                    from core.tts import create_tts_player
-                    player = create_tts_player({"tts_engine": "edgetts"})
-                    await loop.run_in_executor(None, lambda: player.speak(greeting, on_level=self.ui.set_audio_level))
+                    player = self._get_tts_player()
+                    if player:
+                        await loop.run_in_executor(None, lambda: player.speak(greeting, on_level=self.ui.set_audio_level))
                 except Exception as _te:
                     print(f"[Ultron] Greeting speech error: {_te}")
                 finally:
@@ -3187,6 +3676,8 @@ class JarvisLive:
                         await self._dashboard.broadcast({"type": "status", "state": "active"})
 
                     self._reconnect_event.clear()  # ignore requests from before this session
+                    if self._loopback is not None:
+                        self._loopback.start()
                     tg.create_task(self._watch_reconnect())
                     tg.create_task(self._send_realtime())
                     tg.create_task(self._listen_audio())

@@ -49,16 +49,18 @@ except ImportError:
     _YTMUSIC_OK = False
 
 
-def _record_audio_5s(output_wav: str, duration: int = 5):
+def _record_audio_6s(output_wav: str, duration: int = 6):
     """
-    Ultra-sensitive dual capture:
-    First tries WASAPI Loopback (captures whatever is playing on the computer crystal clear).
-    If loopback has silence (user playing from phone/room), captures from the microphone.
+    Ultra-sensitive 6-second dual capture:
+    Quickly probes WASAPI Loopback (0.35s) to check if PC speakers are playing;
+    if yes, records 6s crystal-clear loopback audio; otherwise records 6s via mic.
     """
     captured = False
 
-    # Attempt 1: Capture from PC Speakers Loopback (if song is playing on YouTube, Spotify, browser, player)
+    # Attempt 1: Quick-probe PC Speakers Loopback
     if _PYAUDIO_OK:
+        p = None
+        stream = None
         try:
             p = pyaudio.PyAudio()
             wasapi_info = p.get_host_api_info_by_type(pyaudio.paWASAPI)
@@ -70,40 +72,49 @@ def _record_audio_5s(output_wav: str, duration: int = 5):
                     break
 
             if loopback_dev:
-                channels = loopback_dev["maxInputChannels"]
+                channels = max(1, int(loopback_dev["maxInputChannels"]))
                 rate = int(loopback_dev["defaultSampleRate"])
                 stream = p.open(
                     format=pyaudio.paInt16,
                     channels=channels,
                     rate=rate,
                     input=True,
-                    input_device_index=loopback_dev["index"]
+                    input_device_index=loopback_dev["index"],
                 )
-                print(f"[MusicIdentifier] 🔊 Listening to PC Audio Output ({duration}s)...")
-                frames = []
                 chunk = 1024
-                total_chunks = int((rate / chunk) * duration)
-                for _ in range(total_chunks):
-                    data = stream.read(chunk, exception_on_overflow=False)
-                    frames.append(data)
-                stream.stop_stream()
-                stream.close()
-                p.terminate()
+                probe_chunks = max(4, int((rate / chunk) * 0.35))
+                frames = [stream.read(chunk, exception_on_overflow=False) for _ in range(probe_chunks)]
+                probe_arr = np.frombuffer(b"".join(frames), dtype=np.int16)
+                probe_rms = float(np.sqrt(np.mean(probe_arr.astype(np.float32) ** 2))) if probe_arr.size else 0.0
 
-                raw_bytes = b"".join(frames)
-                arr = np.frombuffer(raw_bytes, dtype=np.int16)
-                rms = float(np.sqrt(np.mean(arr.astype(np.float32) ** 2)))
-                print(f"[MusicIdentifier] Loopback audio captured RMS: {rms:.1f}")
-
-                # If PC sound is playing, write it directly!
-                if rms > 80.0:
-                    sf.write(output_wav, arr, rate)
+                if probe_rms > 25.0:
+                    print(f"[MusicIdentifier] 🔊 Listening to PC Audio Output ({duration}s)...")
+                    rem_chunks = max(1, int((rate / chunk) * max(1.0, duration - 0.35)))
+                    for _ in range(rem_chunks):
+                        frames.append(stream.read(chunk, exception_on_overflow=False))
+                    raw_bytes = b"".join(frames)
+                    arr = np.frombuffer(raw_bytes, dtype=np.int16)
+                    if channels > 1 and arr.size >= channels:
+                        arr = arr.reshape(-1, channels).mean(axis=1).astype(np.int16)
+                    sf.write(output_wav, arr, rate, subtype="PCM_16")
                     captured = True
                     print("[MusicIdentifier] ✅ Using crystal-clear PC audio source.")
         except Exception as e:
             print(f"[MusicIdentifier] Loopback attempt note: {e}")
+        finally:
+            if stream is not None:
+                try:
+                    stream.stop_stream()
+                    stream.close()
+                except Exception:
+                    pass
+            if p is not None:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
 
-    # Attempt 2: Capture from High-Gain Microphone (if song is playing on phone/speaker in room)
+    # Attempt 2: Capture from High-Gain Microphone (phone / speaker in room)
     if not captured:
         try:
             sample_rate = 44100
@@ -111,15 +122,13 @@ def _record_audio_5s(output_wav: str, duration: int = 5):
             rec = sd.rec(int(duration * sample_rate), samplerate=sample_rate, channels=1, dtype="float32")
             sd.wait()
 
-            # Dynamic software amplification (boost quiet audio so Shazam catches subtle riffs)
-            max_val = np.max(np.abs(rec))
+            max_val = float(np.max(np.abs(rec)))
             if max_val > 0.0001:
-                # Amplify up to 0.85 peak
                 boost_factor = min(20.0, 0.85 / max_val)
-                rec = rec * boost_factor
-                print(f"[MusicIdentifier] Amplified mic audio by {boost_factor:.1f}x (Peak: {np.max(np.abs(rec)):.2f})")
+                rec = np.clip(rec * boost_factor, -1.0, 1.0)
+                print(f"[MusicIdentifier] Amplified mic audio by {boost_factor:.1f}x")
 
-            sf.write(output_wav, rec, sample_rate)
+            sf.write(output_wav, rec, sample_rate, subtype="PCM_16")
             captured = True
         except Exception as e:
             print(f"[MusicIdentifier] Mic capture failed: {e}")
@@ -149,35 +158,218 @@ def _play_on_youtube(query: str, video_id: str | None = None) -> bool:
             except Exception as _ye:
                 print(f"[MusicIdentifier] YTMusic search note: {_ye}")
 
-        from actions.youtube_video import _search_video_id, _open_url
-        vid = _search_video_id(f"{query} song")
-        if vid:
-            url = f"https://www.youtube.com/watch?v={vid}"
-            _open_url(url)
+        from actions.youtube_video import _scrape_first_video_url, _open_url
+        video_url = _scrape_first_video_url(f"{query} official audio")
+        if not video_url:
+            video_url = _scrape_first_video_url(query)
+        if video_url:
+            print(f"[MusicIdentifier] Opening YouTube video: {video_url}")
+            _open_url(video_url)
             return True
     except Exception as e:
         print(f"[MusicIdentifier] YouTube helper fallback: {e}")
 
-    # Fallback: Direct YouTube search play
+    # Fallback: yt-dlp direct lookup before falling back to search page
+    try:
+        import yt_dlp
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": True}) as ydl:
+            info = ydl.extract_info(f"ytsearch1:{query}", download=False)
+            entries = (info or {}).get("entries") or []
+            if entries and entries[0].get("id"):
+                url = f"https://www.youtube.com/watch?v={entries[0]['id']}"
+                webbrowser.open(url)
+                return True
+    except Exception as _ye:
+        print(f"[MusicIdentifier] yt-dlp search note: {_ye}")
+
+    # Last resort: Direct YouTube search results
     search_url = f"https://www.youtube.com/results?search_query={quote_plus(query)}"
     webbrowser.open(search_url)
     return True
 
 
 async def _fingerprint_shazam(wav_path: str) -> dict | None:
+    shazam = Shazam()
     try:
-        shazam = Shazam()
         out = await shazam.recognize(wav_path)
-        track = out.get("track")
+        track = (out or {}).get("track")
         if track:
             return {
                 "title": track.get("title", ""),
                 "artist": track.get("subtitle", ""),
-                "source": "shazam"
+                "source": "shazam",
             }
     except Exception as e:
         print(f"[MusicIdentifier] Shazam match note: {e}")
+    finally:
+        try:
+            await shazam.close()
+        except Exception:
+            pass
     return None
+
+
+def _run_shazam_sync(wav_path: str) -> dict | None:
+    try:
+        return asyncio.run(_fingerprint_shazam(wav_path))
+    except RuntimeError:
+        import concurrent.futures
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(lambda: asyncio.run(_fingerprint_shazam(wav_path))).result()
+
+
+def _is_command_echo(text: str) -> bool:
+    low = (text or "").lower().strip()
+    if not low or len(low.split()) < 2:
+        return True
+    cmd_markers = (
+        "ultron", "jarvis", "shazam", "activate", "song play", "music play",
+        "gana sun", "gaana sun", "find song", "find music", "identify",
+    )
+    return any(m in low for m in cmd_markers)
+
+
+def _identify_progressive(duration: int = 6, player=None) -> tuple[dict | None, str | None]:
+    """
+    Capture PC Loopback + Microphone in progressive slices (2.5s -> 4.5s -> 6.0s).
+    Runs Shazam after each slice and returns IMMEDIATELY as soon as a song matches,
+    never waiting for the full window or song end.
+    """
+    import concurrent.futures
+
+    slices = [2.5, 2.0, max(1.0, float(duration) - 4.5)]
+    if duration <= 3:
+        slices = [float(duration)]
+
+    # Open WASAPI loopback stream if available
+    p = None
+    lb_stream = None
+    lb_channels = 1
+    lb_rate = 44100
+    if _PYAUDIO_OK:
+        try:
+            p = pyaudio.PyAudio()
+            wasapi_info = p.get_host_api_info_by_type(pyaudio.paWASAPI)
+            default_speakers = p.get_device_info_by_index(wasapi_info["defaultOutputDevice"])
+            for loopback in p.get_loopback_device_info_generator():
+                if default_speakers["name"] in loopback["name"]:
+                    lb_channels = max(1, int(loopback["maxInputChannels"]))
+                    lb_rate = int(loopback["defaultSampleRate"])
+                    lb_stream = p.open(
+                        format=pyaudio.paInt16,
+                        channels=lb_channels,
+                        rate=lb_rate,
+                        input=True,
+                        input_device_index=loopback["index"],
+                    )
+                    break
+        except Exception as e:
+            print(f"[MusicIdentifier] Loopback init note: {e}")
+            lb_stream = None
+
+    lb_frames: list[bytes] = []
+    mic_chunks: list[np.ndarray] = []
+    last_best_wav: str | None = None
+    temp_files: list[str] = []
+
+    def _read_lb(sec: float) -> bytes:
+        if lb_stream is None:
+            return b""
+        chunk = 1024
+        n_chunks = max(1, int((lb_rate / chunk) * sec))
+        buf = []
+        for _ in range(n_chunks):
+            buf.append(lb_stream.read(chunk, exception_on_overflow=False))
+        return b"".join(buf)
+
+    def _read_mic(sec: float) -> np.ndarray:
+        try:
+            rec = sd.rec(int(sec * 44100), samplerate=44100, channels=1, dtype="float32")
+            sd.wait()
+            return rec.reshape(-1)
+        except Exception:
+            return np.zeros(0, dtype="float32")
+
+    try:
+        elapsed = 0.0
+        for idx, sec in enumerate(slices):
+            if sec <= 0.2:
+                continue
+            elapsed += sec
+            if player and idx == 0:
+                player.write_log(f"[Music] 🎵 Listening & fingerprinting ({elapsed:.1f}s)...")
+            print(f"[MusicIdentifier] 🎧 Capturing slice {idx + 1} ({sec:.1f}s, total {elapsed:.1f}s)...")
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as cap_pool:
+                f_lb = cap_pool.submit(_read_lb, sec)
+                f_mic = cap_pool.submit(_read_mic, sec)
+                lb_bytes = f_lb.result()
+                mic_arr = f_mic.result()
+
+            if lb_bytes:
+                lb_frames.append(lb_bytes)
+            if mic_arr.size:
+                mic_chunks.append(mic_arr)
+
+            # Build cumulative candidates ordered by signal strength
+            candidates: list[tuple[str, str]] = []
+            if lb_frames:
+                raw_lb = b"".join(lb_frames)
+                arr_lb = np.frombuffer(raw_lb, dtype=np.int16)
+                if lb_channels > 1 and arr_lb.size >= lb_channels:
+                    arr_lb = arr_lb.reshape(-1, lb_channels).mean(axis=1).astype(np.int16)
+                lb_rms = float(np.sqrt(np.mean(arr_lb.astype(np.float32) ** 2))) if arr_lb.size else 0.0
+                if lb_rms > 25.0:
+                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                        lb_wav = tf.name
+                    sf.write(lb_wav, arr_lb, lb_rate, subtype="PCM_16")
+                    temp_files.append(lb_wav)
+                    candidates.append(("loopback", lb_wav))
+
+            if mic_chunks:
+                full_mic = np.concatenate(mic_chunks)
+                mic_rms = float(np.sqrt(np.mean(full_mic ** 2))) if full_mic.size else 0.0
+                if mic_rms > 0.0005:
+                    max_val = float(np.max(np.abs(full_mic)))
+                    scaled = full_mic
+                    if max_val > 0.0001:
+                        boost = min(20.0, 0.85 / max_val)
+                        scaled = np.clip(full_mic * boost, -1.0, 1.0)
+                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                        mic_wav = tf.name
+                    sf.write(mic_wav, scaled, 44100, subtype="PCM_16")
+                    temp_files.append(mic_wav)
+                    candidates.append(("mic", mic_wav))
+
+            if candidates:
+                last_best_wav = candidates[0][1]
+
+            for src_name, wav_path in candidates:
+                print(f"[MusicIdentifier] ⚡ Running Shazam ({src_name}, {elapsed:.1f}s)...")
+                track_info = _run_shazam_sync(wav_path)
+                if track_info and track_info.get("title"):
+                    print(f"[MusicIdentifier] ✅ Instant match via {src_name} at {elapsed:.1f}s!")
+                    return track_info, None
+
+        return None, last_best_wav
+    finally:
+        if lb_stream is not None:
+            try:
+                lb_stream.stop_stream()
+                lb_stream.close()
+            except Exception:
+                pass
+        if p is not None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+        for fpath in temp_files:
+            if fpath != last_best_wav and os.path.exists(fpath):
+                try:
+                    os.remove(fpath)
+                except Exception:
+                    pass
 
 
 def _transcribe_lyrics(wav_path: str) -> str:
@@ -204,40 +396,34 @@ def identify_song(
     response=None,
 ) -> str:
     params = parameters or {}
-    duration = 5  # Fixed exactly to 5 seconds as requested for ultra-fast recognition
-    auto_play = params.get("auto_play", True)
+    try:
+        duration = max(3, min(8, int(params.get("duration", 6))))
+    except Exception:
+        duration = 6
+    auto_play = bool(params.get("auto_play", True))
 
     if not _SHAZAM_OK:
         return "Music recognition libraries missing. Please run: pip install shazamio sounddevice soundfile numpy ytmusicapi pyaudiowpatch"
 
     if player:
-        player.write_log(f"[Music] 🎵 Sonic sensor active: listening to song (5s)...")
-    if speak:
-        speak("Listening to the music now, Boss. 5 seconds.")
+        player.write_log(f"[Music] 🎵 Shazam sensor active: listening ({duration}s)...")
+    # Do not block recording with slow TTS before capturing audio!
+    try:
+        from actions.audio_matrix import play_sound_async
+        play_sound_async("sonar")
+    except Exception:
+        pass
 
     temp_wav = None
     try:
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
-            temp_wav = tf.name
+        # Progressive dual-source Shazam: exits IMMEDIATELY as soon as song matches (as fast as 2.5s)
+        track_info, temp_wav = _identify_progressive(duration=duration, player=player)
 
-        # Record exactly 5 seconds
-        _record_audio_5s(temp_wav, duration=duration)
-
-        # Step 1: Instant Shazam Fingerprinting
-        print("[MusicIdentifier] ⚡ Running Shazam acoustic recognition...")
-        track_info = None
-        try:
-            track_info = asyncio.run(_fingerprint_shazam(temp_wav))
-        except RuntimeError:
-            import concurrent.futures
-            with concurrent.futures.ThreadPoolExecutor() as pool:
-                track_info = pool.submit(lambda: asyncio.run(_fingerprint_shazam(temp_wav))).result()
-
-        # Step 2: Fallback to lyrics extraction
-        if not track_info or not track_info.get("title"):
+        # Fallback to lyrics extraction only if Shazam missed all passes and text isn't a voice command echo
+        if (not track_info or not track_info.get("title")) and temp_wav:
             print("[MusicIdentifier] Checking sung lyrics / vocal signature...")
             lyrics = _transcribe_lyrics(temp_wav)
-            if lyrics and len(lyrics) > 3:
+            if lyrics and len(lyrics) > 3 and not _is_command_echo(lyrics):
                 track_info = {
                     "title": lyrics,
                     "artist": "",
@@ -269,10 +455,12 @@ def identify_song(
             # Open browser immediately without waiting for TTS
             _play_on_youtube(full_query)
             if speak:
-                speak(f"That's {title}, Boss. Playing on YouTube.")
+                by_artist = f" by {artist}" if artist else ""
+                speak(f"That's {title}{by_artist}, Boss. Playing on YouTube.")
         else:
             if speak:
-                speak(f"That's {title}, Boss.")
+                by_artist = f" by {artist}" if artist else ""
+                speak(f"That's {title}{by_artist}, Boss.")
 
         return reply
 
@@ -290,13 +478,13 @@ def identify_song(
 
 TOOL = {
     "name": "identify_song",
-    "description": "Listens for exactly 5 seconds to ambient music or computer audio, identifies what song it is with high sensitivity, and instantly opens and plays it on YouTube. Use this whenever the user asks: 'gana sun kar bata', 'gaana suno', 'which song is this', 'konsa gana hai', 'song identify kar', or 'detect song'.",
+    "description": "Listens for 6 seconds to ambient music or computer audio via Shazam, identifies the exact song name and artist, and immediately plays it on YouTube.",
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "duration": {
                 "type": "INTEGER",
-                "description": "Duration in seconds (default: 5)."
+                "description": "Duration in seconds (default: 6)."
             },
             "auto_play": {
                 "type": "BOOLEAN",

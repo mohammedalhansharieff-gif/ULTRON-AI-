@@ -13,6 +13,13 @@ _SYSTEM = platform.system()
 
 _APP_ALIASES: dict[str, dict[str, str]] = {
 
+    "youtube":            {"Windows": "https://www.youtube.com",   "Darwin": "https://www.youtube.com",   "Linux": "https://www.youtube.com"},
+    "yt":                 {"Windows": "https://www.youtube.com",   "Darwin": "https://www.youtube.com",   "Linux": "https://www.youtube.com"},
+    "google":             {"Windows": "https://www.google.com",    "Darwin": "https://www.google.com",    "Linux": "https://www.google.com"},
+    "gmail":              {"Windows": "https://mail.google.com",   "Darwin": "https://mail.google.com",   "Linux": "https://mail.google.com"},
+    "github":             {"Windows": "https://github.com",        "Darwin": "https://github.com",        "Linux": "https://github.com"},
+    "chatgpt":            {"Windows": "https://chatgpt.com",       "Darwin": "https://chatgpt.com",       "Linux": "https://chatgpt.com"},
+    "claude":             {"Windows": "https://claude.ai",         "Darwin": "https://claude.ai",         "Linux": "https://claude.ai"},
     "chrome":             {"Windows": "chrome",                  "Darwin": "Google Chrome",        "Linux": "google-chrome"},
     "google chrome":      {"Windows": "chrome",                  "Darwin": "Google Chrome",        "Linux": "google-chrome"},
     "firefox":            {"Windows": "firefox",                 "Darwin": "Firefox",              "Linux": "firefox"},
@@ -78,6 +85,13 @@ def _normalize(raw: str) -> str:
     return raw  
 
 def _launch_windows(app_name: str) -> bool:
+    if app_name.startswith(("http://", "https://")):
+        try:
+            import webbrowser
+            webbrowser.open(app_name)
+            return True
+        except Exception as e:
+            print(f"[open_app] webbrowser failed: {e}")
 
     if shutil.which(app_name) or shutil.which(app_name.split(".")[0]):
         try:
@@ -106,6 +120,9 @@ def _launch_windows(app_name: str) -> bool:
                 return True
             except Exception:
                 pass
+
+    if len(app_name.split()) > 3:
+        return False
 
     try:
         import pyautogui
@@ -160,6 +177,9 @@ def _launch_macos(app_name: str) -> bool:
             return True
         except Exception:
             pass
+
+    if len(app_name.split()) > 3:
+        return False
 
     try:
         import pyautogui

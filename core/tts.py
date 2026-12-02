@@ -8,6 +8,7 @@ ElevenLabs  – cloud API (API key required, best quality)
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import os
 import queue as _queue
 import re
@@ -153,22 +154,64 @@ def apply_ultron_voice_warp(
     return result.astype(np.float32)
 
 
-# Global playback lock and active stream handle to prevent overlapping / echo / multiple audio playback
+# Global playback lock, active stream handle, and cancellation epoch to prevent
+# overlapping / echo / stale audio playback across threads.
 _AUDIO_PLAYBACK_LOCK = threading.Lock()
 _ACTIVE_AUDIO_STREAM = None
+_SPEECH_EPOCH_LOCK = threading.Lock()
+_SPEECH_EPOCH = 0
 
-def _play_audio_bytes(audio_bytes: bytes, on_level: Optional[Callable[[float], None]] = None) -> None:
-    """Decode MP3/WAV/OGG bytes and play via sounddevice (uses miniaudio), strictly serialized without overlaps."""
-    global _ACTIVE_AUDIO_STREAM
-    import miniaudio
 
-    # Stop any currently playing audio so new speech immediately preempts old overlapping speech
+def get_speech_epoch() -> int:
+    """Return current speech generation token (bumped on interrupt/new speech)."""
+    with _SPEECH_EPOCH_LOCK:
+        return _SPEECH_EPOCH
+
+
+def stop_all_speech() -> int:
+    """Immediately stop any active TTS playback and invalidate queued speech."""
+    global _SPEECH_EPOCH
+    with _SPEECH_EPOCH_LOCK:
+        _SPEECH_EPOCH += 1
+        new_epoch = _SPEECH_EPOCH
     try:
         sd.stop()
     except Exception:
         pass
+    stream = _ACTIVE_AUDIO_STREAM
+    if stream is not None:
+        try:
+            stream.abort()
+        except Exception:
+            try:
+                stream.stop()
+            except Exception:
+                pass
+    return new_epoch
+
+
+def _play_audio_bytes(
+    audio_bytes: bytes,
+    on_level: Optional[Callable[[float], None]] = None,
+    epoch: Optional[int] = None,
+) -> None:
+    """Decode MP3/WAV/OGG bytes and play via sounddevice (uses miniaudio), strictly serialized without overlaps."""
+    global _ACTIVE_AUDIO_STREAM
+    import miniaudio
+
+    if epoch is not None and epoch != get_speech_epoch():
+        return
 
     with _AUDIO_PLAYBACK_LOCK:
+        if epoch is not None and epoch != get_speech_epoch():
+            return
+
+        # Ensure any leftover sounddevice playback from another caller is stopped cleanly
+        try:
+            sd.stop()
+        except Exception:
+            pass
+
         decoded = miniaudio.decode(
             audio_bytes,
             output_format=miniaudio.SampleFormat.FLOAT32,
@@ -184,10 +227,10 @@ def _play_audio_bytes(audio_bytes: bytes, on_level: Optional[Callable[[float], N
         except Exception:
             pass
 
-        # Anti-clipping pre-roll & post-roll silence buffer
+        # Minimal anti-clipping pre-roll & post-roll (kept tight for instant audio start)
         sr = decoded.sample_rate
-        preroll = np.zeros(int(0.18 * sr), dtype=np.float32)
-        postroll = np.zeros(int(0.10 * sr), dtype=np.float32)
+        preroll = np.zeros(int(0.02 * sr), dtype=np.float32)
+        postroll = np.zeros(int(0.03 * sr), dtype=np.float32)
         samples = np.concatenate([preroll, samples, postroll])
 
         device = None
@@ -199,7 +242,7 @@ def _play_audio_bytes(audio_bytes: bytes, on_level: Optional[Callable[[float], N
         except Exception:
             pass
 
-        if on_level is None:
+        if on_level is None and epoch is None:
             try:
                 sd.play(samples, decoded.sample_rate, device=device)
                 sd.wait()
@@ -218,6 +261,10 @@ def _play_audio_bytes(audio_bytes: bytes, on_level: Optional[Callable[[float], N
 
         def callback(outdata, frames, time_info, status):
             nonlocal idx
+            if epoch is not None and epoch != get_speech_epoch():
+                outdata.fill(0)
+                done_event.set()
+                return
             rem = total - idx
             if rem <= 0:
                 outdata.fill(0)
@@ -232,12 +279,13 @@ def _play_audio_bytes(audio_bytes: bytes, on_level: Optional[Callable[[float], N
             else:
                 outdata[:, 0] = chunk
             idx += take
-            rms = float(np.sqrt(np.mean(chunk ** 2))) if take > 0 else 0.0
-            lvl = min(1.0, max(0.0, rms * 4.0))
-            try:
-                on_level(lvl)
-            except Exception:
-                pass
+            if on_level is not None:
+                rms = float(np.sqrt(np.mean(chunk ** 2))) if take > 0 else 0.0
+                lvl = min(1.0, max(0.0, rms * 4.0))
+                try:
+                    on_level(lvl)
+                except Exception:
+                    pass
 
         try:
             with sd.OutputStream(
@@ -251,17 +299,19 @@ def _play_audio_bytes(audio_bytes: bytes, on_level: Optional[Callable[[float], N
                 _ACTIVE_AUDIO_STREAM = stream
                 done_event.wait()
         except Exception:
-            try:
-                sd.play(samples, decoded.sample_rate, device=device)
-                sd.wait()
-            except Exception:
-                pass
+            if epoch is None or epoch == get_speech_epoch():
+                try:
+                    sd.play(samples, decoded.sample_rate, device=device)
+                    sd.wait()
+                except Exception:
+                    pass
         finally:
             _ACTIVE_AUDIO_STREAM = None
-            try:
-                on_level(0.0)
-            except Exception:
-                pass
+            if on_level is not None:
+                try:
+                    on_level(0.0)
+                except Exception:
+                    pass
 
 
 # ---------------------------------------------------------------------------
@@ -435,7 +485,10 @@ def is_hindi_content(text: str) -> bool:
         "bataiye", "batao", "hum", "aap", "mera", "meri", "mere", "aapka", "aapki",
         "namaste", "namaskar", "shukriya", "dhanyawad", "alvida", "kholo", "chalu",
         "band", "roko", "aaj", "kal", "abhi", "zaroor", "bolo", "boliye", "kripya",
-        "sunao", "suno", "madad", "chahiye", "raha", "rahe", "rahi", "hoga", "hogi"
+        "sunao", "suno", "madad", "chahiye", "raha", "rahe", "rahi", "hoga", "hogi",
+        "kar", "karke", "kr", "krkay", "krna", "kro", "mujhe", "mujay", "chalao", "chala", "bata", "btao", "konsa",
+        "kaunsa", "sun", "tum", "jaldi", "ruk", "chup", "bhai", "khol", "dekho",
+        "aur", "hai", "hain", "mein", "pe", "se", "ka", "ki", "ko", "gaana",
     }
     words = set(re.findall(r"\b[a-zA-Z]+\b", text.lower()))
     return len(words.intersection(hinglish_markers)) >= 2
@@ -445,16 +498,19 @@ def resolve_voice_for_text(text: str, default_voice: str) -> str:
     """Dynamically routes text to an appropriate high-fidelity neural voice."""
     if is_hindi_content(text):
         v_lower = (default_voice or "").lower()
-        # If user selected a female assistant voice (FRIDAY, Nova), use Swara
         if any(f in v_lower for f in ("aria", "jenny", "swara", "female", "kore", "aoede", "friday", "nova")):
             return "hi-IN-SwaraNeural"
-        # For Ultron and other male personas, use deep commanding Madhur Neural
         return "hi-IN-MadhurNeural"
     return default_voice
 
 
+_EDGE_CACHE_LOCK = threading.Lock()
+_EDGE_CACHE: "OrderedDict[tuple[str, str, str, str], bytes]" = OrderedDict()
+_EDGE_CACHE_MAX = 128
+
+
 class EdgeTTSEngine:
-    """Microsoft EdgeTTS – free, high-fidelity neural voices with chunked resilience."""
+    """Microsoft EdgeTTS – free, high-fidelity neural voices with pipelined streaming & cache."""
 
     def __init__(self, voice: Optional[str] = None, rate: Optional[str] = None, pitch: Optional[str] = None):
         self._voice = voice
@@ -480,6 +536,13 @@ class EdgeTTSEngine:
             return self._pitch or "-18Hz"
 
     async def _synth_chunk(self, text: str, voice: str, rate: str, pitch: str = "-18Hz") -> bytes:
+        key = (text, voice, rate, pitch)
+        with _EDGE_CACHE_LOCK:
+            cached = _EDGE_CACHE.get(key)
+            if cached:
+                _EDGE_CACHE.move_to_end(key)
+                return cached
+
         import edge_tts
         for attempt in range(2):
             try:
@@ -489,58 +552,149 @@ class EdgeTTSEngine:
                     if chunk["type"] == "audio":
                         buf.extend(chunk["data"])
                 if buf:
-                    return bytes(buf)
+                    data = bytes(buf)
+                    with _EDGE_CACHE_LOCK:
+                        _EDGE_CACHE[key] = data
+                        while len(_EDGE_CACHE) > _EDGE_CACHE_MAX:
+                            _EDGE_CACHE.popitem(last=False)
+                    return data
             except Exception as e:
                 if attempt == 0:
-                    await asyncio.sleep(0.3)
+                    await asyncio.sleep(0.15)
                     continue
                 raise e
         return b""
 
-    def speak(self, text: str, on_level: Optional[Callable[[float], None]] = None) -> None:
+    def prewarm(self, phrases: list[str]) -> None:
+        """Warm cache in background so common commands speak with 0ms synth latency."""
+        active_voice = self.voice
+        active_rate = self.rate
+        active_pitch = self.pitch
+
+        def _bg():
+            loop = asyncio.new_event_loop()
+            try:
+                async def _run():
+                    sem = asyncio.Semaphore(3)
+                    async def _one(txt: str):
+                        clean = _clean_tts_text(txt)
+                        if not clean:
+                            return
+                        cv = resolve_voice_for_text(clean, active_voice)
+                        cp = "-15Hz" if "hi-in" in cv.lower() else active_pitch
+                        async with sem:
+                            try:
+                                await asyncio.wait_for(self._synth_chunk(clean, cv, active_rate, cp), timeout=8.0)
+                            except Exception:
+                                pass
+                    await asyncio.gather(*[_one(p) for p in phrases])
+                loop.run_until_complete(_run())
+            except Exception:
+                pass
+            finally:
+                loop.close()
+
+        threading.Thread(target=_bg, daemon=True, name="tts-prewarm").start()
+
+    def speak(
+        self,
+        text: str,
+        on_level: Optional[Callable[[float], None]] = None,
+        epoch: Optional[int] = None,
+    ) -> None:
         clean = _clean_tts_text(text)
         if not clean:
+            return
+        if epoch is not None and epoch != get_speech_epoch():
             return
 
         active_voice = self.voice
         active_rate = self.rate
         active_pitch = self.pitch
-        chunks = _split_speech_chunks(clean, max_chars=180)
+        chunks = _split_speech_chunks(clean, max_chars=140)
 
-        # Concurrently synthesize chunks with Semaphore(3)
-        async def _synthesize_all() -> list[bytes]:
-            sem = asyncio.Semaphore(3)
-            async def _safe_synth(c: str) -> bytes:
-                async with sem:
-                    try:
-                        chunk_voice = resolve_voice_for_text(c, active_voice)
-                        chunk_pitch = active_pitch
-                        if "hi-in" in chunk_voice.lower():
-                            chunk_pitch = "-15Hz"
-                        return await asyncio.wait_for(
-                            self._synth_chunk(c, chunk_voice, active_rate, chunk_pitch),
-                            timeout=25.0
-                        )
-                    except Exception as ce:
-                        print(f"[TTS] EdgeTTS chunk synthesis error: {ce}")
-                        return b""
-            return await asyncio.gather(*[_safe_synth(c) for c in chunks])
-
-        loop = asyncio.new_event_loop()
-        try:
-            audio_chunks = loop.run_until_complete(_synthesize_all())
-        finally:
-            loop.close()
-
-        # Combine all successful chunks into one stream for gapless playback
-        combined = b"".join(b for b in audio_chunks if b)
-        if combined:
+        # Single-chunk fast path (no producer thread needed)
+        if len(chunks) == 1:
+            chunk_voice = resolve_voice_for_text(chunks[0], active_voice)
+            chunk_pitch = "-15Hz" if "hi-in" in chunk_voice.lower() else active_pitch
+            audio_bytes = b""
+            loop = asyncio.new_event_loop()
             try:
-                _play_audio_bytes(combined, on_level=on_level)
-                return
-            except Exception as pe:
-                print(f"[TTS] Playback error: {pe}")
+                audio_bytes = loop.run_until_complete(
+                    asyncio.wait_for(self._synth_chunk(chunks[0], chunk_voice, active_rate, chunk_pitch), timeout=15.0)
+                )
+            except Exception as ce:
+                print(f"[TTS] EdgeTTS synthesis error: {ce}")
+            finally:
+                loop.close()
 
+            if epoch is not None and epoch != get_speech_epoch():
+                return
+            if audio_bytes:
+                try:
+                    _play_audio_bytes(audio_bytes, on_level=on_level, epoch=epoch)
+                    return
+                except Exception as pe:
+                    print(f"[TTS] Playback error: {pe}")
+        else:
+            # Producer-consumer pipelining: play sentence 1 immediately while 2..N synthesize
+            audio_q: "_queue.Queue[bytes | None]" = _queue.Queue()
+
+            def _producer():
+                loop = asyncio.new_event_loop()
+                try:
+                    async def _run():
+                        sem = asyncio.Semaphore(3)
+                        async def _synth_one(c: str) -> bytes:
+                            if epoch is not None and epoch != get_speech_epoch():
+                                return b""
+                            async with sem:
+                                if epoch is not None and epoch != get_speech_epoch():
+                                    return b""
+                                try:
+                                    cv = resolve_voice_for_text(c, active_voice)
+                                    cp = "-15Hz" if "hi-in" in cv.lower() else active_pitch
+                                    return await asyncio.wait_for(
+                                        self._synth_chunk(c, cv, active_rate, cp),
+                                        timeout=15.0,
+                                    )
+                                except Exception as ce:
+                                    print(f"[TTS] EdgeTTS chunk synthesis error: {ce}")
+                                    return b""
+                        tasks = [asyncio.create_task(_synth_one(c)) for c in chunks]
+                        for t in tasks:
+                            data = await t
+                            if epoch is not None and epoch != get_speech_epoch():
+                                break
+                            if data:
+                                audio_q.put(data)
+                    loop.run_until_complete(_run())
+                except Exception as e:
+                    print(f"[TTS] EdgeTTS pipeline error: {e}")
+                finally:
+                    loop.close()
+                    audio_q.put(None)
+
+            prod = threading.Thread(target=_producer, daemon=True)
+            prod.start()
+            played_any = False
+            while True:
+                item = audio_q.get()
+                if item is None:
+                    break
+                if epoch is not None and epoch != get_speech_epoch():
+                    break
+                try:
+                    _play_audio_bytes(item, on_level=on_level, epoch=epoch)
+                    played_any = True
+                except Exception as pe:
+                    print(f"[TTS] Playback error: {pe}")
+            prod.join(timeout=1.0)
+            if played_any or (epoch is not None and epoch != get_speech_epoch()):
+                return
+
+        if epoch is not None and epoch != get_speech_epoch():
+            return
         # True offline emergency fallback only
         print("[TTS] EdgeTTS unavailable — using local speech engine.")
         try:
@@ -825,26 +979,45 @@ class TTSPlayer:
     def is_playing(self) -> bool:
         return self._playing
 
+    def prewarm(self, phrases: list[str]) -> None:
+        if hasattr(self._engine, "prewarm"):
+            try:
+                self._engine.prewarm(phrases)
+            except Exception:
+                pass
+
     def speak(
         self,
         text:     str,
         on_start: Optional[Callable] = None,
         on_done:  Optional[Callable] = None,
         on_level: Optional[Callable] = None,
+        preempt:  bool = True,
+        epoch:    Optional[int] = None,
     ) -> None:
         """Synthesise and play text. BLOCKING – call from a dedicated thread."""
+        if preempt and epoch is None:
+            epoch = stop_all_speech()
+        elif epoch is None:
+            epoch = get_speech_epoch()
+
         try:
             with self._lock:
+                if epoch != get_speech_epoch():
+                    return
                 self._playing = True
             if on_start:
                 on_start()
-            if on_level is not None:
-                try:
-                    self._engine.speak(text, on_level=on_level)
-                except TypeError:
+            try:
+                self._engine.speak(text, on_level=on_level, epoch=epoch)
+            except TypeError:
+                if on_level is not None:
+                    try:
+                        self._engine.speak(text, on_level=on_level)
+                    except TypeError:
+                        self._engine.speak(text)
+                else:
                     self._engine.speak(text)
-            else:
-                self._engine.speak(text)
         except Exception as e:
             print(f"[TTS] Error: {e}")
         finally:
@@ -854,9 +1027,22 @@ class TTSPlayer:
                 on_done()
 
     def stop(self) -> None:
-        sd.stop()
+        stop_all_speech()
         with self._lock:
             self._playing = False
+
+
+_SHARED_PLAYER_LOCK = threading.Lock()
+_SHARED_PLAYER: Optional[TTSPlayer] = None
+
+
+def get_shared_tts_player() -> TTSPlayer:
+    """Return the process-wide singleton TTSPlayer to guarantee no overlapping voices."""
+    global _SHARED_PLAYER
+    with _SHARED_PLAYER_LOCK:
+        if _SHARED_PLAYER is None:
+            _SHARED_PLAYER = create_tts_player({"tts_engine": "edgetts"})
+        return _SHARED_PLAYER
 
 
 # ---------------------------------------------------------------------------
