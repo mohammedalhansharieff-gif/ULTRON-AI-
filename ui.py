@@ -553,9 +553,60 @@ class HudCanvas(QWidget):
             ny = (pos.y() - h / 2.0) / (h / 2.0)
             if self._avatar is not None and hasattr(self._avatar, "set_cursor"):
                 self._avatar.set_cursor(max(-1.0, min(1.0, nx)), max(-1.0, min(1.0, ny)), active=True)
+            self._ensure_scramble_hover()
             self.update()
         except Exception:
             pass
+
+    def _ensure_scramble_hover(self) -> None:
+        """Install ScrambleText hover animation globally on all HUD labels and buttons."""
+        if getattr(self, "_scramble_installed", False):
+            return
+        self._scramble_installed = True
+        import random
+        import time
+        from PyQt6.QtCore import QEvent, QObject, QTimer
+        from PyQt6.QtWidgets import QApplication, QLabel, QPushButton
+
+        CHARS = "!@#$%^&*()_+-=[]{}|;:,.<>?/~`░▒▓█▀▄■□▪▫●○◆◇◈◊※†‡"
+
+        class _ScrambleFilter(QObject):
+            def __init__(self, parent=None):
+                super().__init__(parent)
+                self._active = {}
+
+            def eventFilter(self, obj, event):
+                if event.type() == QEvent.Type.Enter and isinstance(obj, (QLabel, QPushButton)):
+                    orig = obj.text()
+                    if not orig or len(orig) > 60 or id(obj) in self._active:
+                        return False
+                    started = time.monotonic()
+                    duration = 0.45
+                    timer = QTimer(obj)
+                    self._active[id(obj)] = (timer, orig)
+
+                    def _tick():
+                        progress = min(1.0, (time.monotonic() - started) / duration)
+                        if progress >= 1.0:
+                            obj.setText(orig)
+                            timer.stop()
+                            self._active.pop(id(obj), None)
+                            return
+                        reveal = int(progress * len(orig))
+                        scrambled = "".join(
+                            ch if (i < reveal or ch == " ") else random.choice(CHARS)
+                            for i, ch in enumerate(orig)
+                        )
+                        obj.setText(scrambled)
+
+                    timer.timeout.connect(_tick)
+                    timer.start(30)
+                return False
+
+        self._scramble_filter = _ScrambleFilter(self)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self._scramble_filter)
 
     def push_visemes(self, frames, hop: float, at: float) -> None:
         """Thread-safe: hand over a schedule of (level, openness, width) frames.

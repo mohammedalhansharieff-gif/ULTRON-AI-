@@ -1,3 +1,4 @@
+import re
 import time
 import subprocess
 import platform
@@ -73,16 +74,25 @@ _APP_ALIASES: dict[str, dict[str, str]] = {
 
 
 def _normalize(raw: str) -> str:
-    key = raw.lower().strip()
+    key = re.sub(r"\s+", " ", (raw or "").lower().strip())
+    if not key:
+        return raw
 
     if key in _APP_ALIASES:
         return _APP_ALIASES[key].get(_SYSTEM, raw)
 
+    # Collapsed match (e.g. "note pad" -> "notepad", "vs code" -> "vscode")
+    collapsed = re.sub(r"[\s\-_]+", "", key)
     for alias_key, os_map in _APP_ALIASES.items():
-        if alias_key in key or key in alias_key:
+        if re.sub(r"[\s\-_]+", "", alias_key) == collapsed:
             return os_map.get(_SYSTEM, raw)
 
-    return raw  
+    # Word-boundary match, preferring longest alias (never match partial substrings like 'u' in 'youtube')
+    for alias_key in sorted(_APP_ALIASES.keys(), key=len, reverse=True):
+        if re.search(rf"\b{re.escape(alias_key)}\b", key):
+            return _APP_ALIASES[alias_key].get(_SYSTEM, raw)
+
+    return raw
 
 def _launch_windows(app_name: str) -> bool:
     if app_name.startswith(("http://", "https://")):
@@ -120,6 +130,20 @@ def _launch_windows(app_name: str) -> bool:
                 return True
             except Exception:
                 pass
+
+    # Try Windows App Paths / shell 'start' before Start Menu typing
+    if len(app_name.split()) <= 2:
+        try:
+            probe = subprocess.run(
+                ["cmd.exe", "/c", "start", "", app_name],
+                capture_output=True,
+                timeout=4,
+            )
+            if probe.returncode == 0:
+                time.sleep(1.5)
+                return True
+        except Exception:
+            pass
 
     if len(app_name.split()) > 3:
         return False

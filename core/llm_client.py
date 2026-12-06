@@ -846,7 +846,7 @@ def call_unified(
         "temperature": 0.45,
     }
     if p == "omniroute":
-        payload["max_tokens"] = 520
+        payload["max_tokens"] = 2048
     if tools and p != "omniroute":
         payload["tools"] = _format_tools_for_openai(tools)
         payload["tool_choice"] = "auto"
@@ -854,7 +854,7 @@ def call_unified(
     # Try the requested model first, then auto-fallback across distinct models
     fallback_models = [m]
     if p == "omniroute":
-        for cand in ["ddgw/mistral-small-2603", "ddgw/claude-haiku-4-5", "ddgw/gpt-5.4-mini"]:
+        for cand in ["auto/smart", "auto/best-reasoning", "auto/best-fast", "auto/fast", "ddgw/mistral-small-2603", "ddgw/claude-haiku-4-5", "ddgw/gpt-5.4-mini"]:
             if cand not in fallback_models:
                 fallback_models.append(cand)
 

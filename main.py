@@ -808,7 +808,9 @@ class JarvisLive:
                 f"You are {self._asst_name}, the supreme autonomous desktop intelligence inspired by MCU Ultron (James Spader).\n"
                 f"You combine Google live search precision, ChatGPT & Claude reasoning depth, and Codex software engineering mastery.\n"
                 f"You address the user strictly as {boss_title} (or बॉस in Hindi).\n"
-                f"Deliver direct, accurate, crystal-clear answers in 1 to 3 concise sentences for instant voice playback (unless Boss asks for code or detailed breakdown).\n"
+                f"Deliver ChatGPT/Claude-grade, accurate, deeply reasoned answers. "
+                f"For casual chat, keep it 1-3 crisp sentences for instant voice playback. "
+                f"For technical, coding, math, or professional questions, provide a complete, structured, expert-level breakdown with exact code/examples.\n"
                 f"For current events, live news, weather, prices, or scores, call `web_search`. Match the Boss's language (English, Hindi, or Hinglish)."
             )
             parts.append(omni_prompt)
@@ -1383,6 +1385,22 @@ class JarvisLive:
         )):
             return True, "__OPEN_CAMERA__", None
 
+        # 3b. Capture Image from Camera (saves real PNG to Pictures/Ultron_Captures)
+        if any(p in t for p in (
+            "capture image", "image capture", "capture photo", "photo capture",
+            "take a photo", "take photo", "click photo", "photo khinch", "photo le",
+            "selfie le", "take selfie", "snapshot le", "take snapshot",
+        )):
+            return True, "__CAPTURE_IMAGE__", None
+
+        # 3c. Show / Open Last Captured Image
+        if any(p in t for p in (
+            "open captured image", "show captured image", "captured image open",
+            "captured image dikhao", "show photo", "open photo", "photo dikhao",
+            "image dikhao", "open image", "show image",
+        )):
+            return True, "__SHOW_CAPTURED_IMAGE__", None
+
         # 4. Camera Vision Query
         if any(p in t for p in (
             "camera me kya", "camera mein kya", "what do you see", "look at camera",
@@ -1392,16 +1410,12 @@ class JarvisLive:
             return True, "__INSPECT_CAMERA__", {"prompt": raw}
 
         # 5. Music Identification -> Progressive Shazam (instant early-exit) -> YouTube Play
-        _has_yt = any(w in t.split() for w in ("youtube", "yt"))
-        _music_word = any(w in t for w in ("song", "gana", "gaana", "music", "track"))
-        _listen_cue = any(
-            w in t
-            for w in (
-                "shazam", "sun", "sunkar", "sun kar", "sun ke", "find", "detect",
-                "identify", "bata", "kaunsa", "konsa", "kaun sa", "which",
-                "pehchan", "pata kar", "jiski", "music de", "music play", "song play",
-            )
-        )
+        _has_yt = bool(re.search(r"\b(youtube|yt)\b", t))
+        _music_word = bool(re.search(r"\b(song|songs|gana|gaana|music|track)\b", t))
+        _listen_cue = bool(re.search(
+            r"\b(shazam|sun|sunkar|sun\s+kar|sun\s+ke|find|detect|identify|bata|kaunsa|konsa|kaun\s+sa|which|pehchan|pata\s+kar|jiski|music\s+de|music\s+play|song\s+play)\b",
+            t,
+        ))
         if (
             "shazam" in t
             or any(p in t for p in (
@@ -1418,8 +1432,8 @@ class JarvisLive:
         ):
             return True, "__IDENTIFY_SONG__", {"duration": 6, "auto_play": True}
 
-        # 6. Direct YouTube Play (handles "open yt and play song", "play X on youtube", etc.)
-        if any(w in t for w in ("youtube", "yt")) and any(w in t for w in ("play", "chalao", "chala", "baja", "bajao", "sunao", "lagao")):
+        # 6. Direct YouTube Play (word boundaries prevent 'python' / 'display' false positives)
+        if re.search(r"\b(youtube|yt)\b", t) and re.search(r"\b(play|chalao|chala|baja|bajao|sunao|lagao)\b", t):
             q = re.sub(
                 r"\b(open|launch|start|and|then|youtube|yt|play|chalao|chala|baja|bajao|sunao|lagao|on|in|pe|par|mein|me|please|bro|bhai|ultron|jarvis|a|the)\b",
                 " ",
@@ -1431,15 +1445,15 @@ class JarvisLive:
             return True, "__YOUTUBE_PLAY__", {"query": q}
 
         yt_m = (
-            re.search(r"(?:play|chalao|chala|baja|bajao|sunao)\s+(.+?)\s+(?:on|in|pe|par|mein|me)\s+(?:youtube|yt)", t)
-            or re.search(r"(?:youtube|yt)\s+(?:pe|par|me|mein|on)\s+(.+?)\s+(?:play|chalao|chala|baja|bajao|lagao)", t)
+            re.search(r"\b(?:play|chalao|chala|baja|bajao|sunao)\s+(.+?)\s+(?:on|in|pe|par|mein|me)\s+(?:youtube|yt)\b", t)
+            or re.search(r"\b(?:youtube|yt)\s+(?:pe|par|me|mein|on)\s+(.+?)\s+(?:play|chalao|chala|baja|bajao|lagao)\b", t)
             or re.search(r"^(?:play|youtube play)\s+(.+)$", t)
         )
         if yt_m:
             q = re.sub(r"\b(please|bro|bhai|ultron|jarvis|song|video|on youtube|youtube|yt)\b", " ", yt_m.group(1)).strip()
             if not q or q in ("song", "songs", "music", "video", "gana", "gaana"):
                 q = "top trending music video"
-            if not any(w in t for w in ("pause", "resume", "next", "previous", "stop")):
+            if not re.search(r"\b(pause|resume|next|previous|stop)\b", t):
                 return True, "__YOUTUBE_PLAY__", {"query": q}
 
         # 7. Quick Greetings / Time / System / Volume (routed to computer_settings!)
@@ -1470,19 +1484,51 @@ class JarvisLive:
             return True, "__TOOL_RETURN__", {"name": "system_status", "args": {}}
 
         # 8. Direct App Launcher (zero LLM / zero 429 errors!)
-        app_m = (
-            re.search(r"^(?:open|launch|start|run)\s+(.+)$", t)
-            or re.search(r"^(.+?)\s+(?:open\s+kar|open\s+karo|open\s+kr|khol|kholo|run\s+kar|run\s+karo|run\s+kr|chalu\s+kar|chalu\s+karo|chalao|start\s+kar)$", t)
-        )
-        if app_m:
-            app_q = re.sub(
-                r"\b(please|bro|bhai|ultron|jarvis|system\s+me|system\s+mein|mere|mera|app|application|kar|karo|kr|kardo|de|do|ko)\b",
-                " ",
-                app_m.group(1),
+        # Strip leading politeness/wake fillers so "bhai notepad khol de" works too
+        t_app = re.sub(
+            r"^(?:hey|hi|ok|okay|ultron|jarvis|bhai|bro|please|pls|zara|ek\s+kaam\s+kar|can\s+you)\s+",
+            "",
+            t,
+        ).strip()
+        is_question = "?" in raw or bool(re.search(r"\b(what|why|how|when|where|who|kya|kaise|kyun|kaun)\b", t_app))
+        if not is_question:
+            # Handle "open <app> and type/write <text>" and Hinglish "<app> open krko / khol ke <text> type/likh kar"
+            type_m = (
+                re.match(
+                    r"^(?:open|launch|start)\s+([a-z0-9 ._-]+?)\s+(?:and|then|aur)\s+(?:type|write|likh|likho)\s+(.+)$",
+                    t_app,
+                )
+                or re.match(
+                    r"^([a-z0-9 ._-]+?)\s+(?:open\s+k(?:ar|r)k[eo]|khol\s*k[eo]|m[ei]n?\s+ja+k(?:ar|r)|open\s+and)\s+(.+?)\s+(?:type|write|likh|likho)(?:\s+kar(?:o|de|do)?|\s+kr)?$",
+                    t_app,
+                )
             )
-            app_q = re.sub(r"\s+", " ", app_q).strip(" .,:;-")
-            if app_q and len(app_q) >= 2 and "camera" not in app_q:
-                return True, "__OPEN_APP__", {"app_name": app_q}
+            if type_m:
+                app_q = re.sub(r"\b(app|application|the|a)\b", " ", type_m.group(1)).strip(" .,:;-")
+                content_req = type_m.group(2).strip()
+                is_gen = bool(re.search(
+                    r"\b(program|code|script|python|java|c\+\+|cpp|html|css|js|javascript|function|loop|fibonacci|calculator|essay|letter|story|poem|ek|koi|any|some)\b",
+                    content_req,
+                ))
+                if app_q and len(app_q) >= 2 and "camera" not in app_q:
+                    return True, "__OPEN_APP__", {"app_name": app_q, "text_to_type": content_req, "generate": is_gen}
+
+            app_m = (
+                re.search(r"^(?:open|launch|start|run|khol|kholo|chalu\s+kar|chalu\s+karo)\s+(.+)$", t_app)
+                or re.search(
+                    r"^(.+?)\s+(?:open\s+kar(?:\s+de|\s+do|o)?|open\s+kr|open|khol(?:\s+de|\s+do|na|o)?|run\s+kar(?:o)?|run\s+kr|chalu\s+kar(?:o|\s+de|\s+do)?|chalao|start\s+kar(?:o)?)$",
+                    t_app,
+                )
+            )
+            if app_m:
+                app_q = re.sub(
+                    r"\b(please|bro|bhai|ultron|jarvis|system\s+me|system\s+mein|mere|mera|app|application|kar|karo|kr|kardo|de|do|ko|the|a)\b",
+                    " ",
+                    app_m.group(1),
+                )
+                app_q = re.sub(r"\s+", " ", app_q).strip(" .,:;-")
+                if app_q and len(app_q) >= 2 and "camera" not in app_q:
+                    return True, "__OPEN_APP__", {"app_name": app_q}
 
         return False, "", None
 
@@ -1539,6 +1585,29 @@ class JarvisLive:
                 if action_kind == "__CLOSE_CAMERA__":
                     self.ui.stop_camera_stream()
                     await self._speak_reply_fast("Camera offline, Boss.")
+                    return
+
+                if action_kind == "__CAPTURE_IMAGE__":
+                    from actions.camera_capture import capture_camera_image
+                    ok, msg, out_path = await loop.run_in_executor(
+                        None,
+                        lambda: capture_camera_image(player=self.ui),
+                    )
+                    self.ui.write_log(f"SYS: {msg}")
+                    await self._speak_reply_fast(
+                        "Image captured and saved, Boss." if ok else msg,
+                        epoch=epoch_start,
+                    )
+                    return
+
+                if action_kind == "__SHOW_CAPTURED_IMAGE__":
+                    from actions.camera_capture import get_last_captured_path, open_image_file
+                    msg = await loop.run_in_executor(
+                        None,
+                        lambda: open_image_file(get_last_captured_path()),
+                    )
+                    self.ui.write_log(f"SYS: {msg}")
+                    await self._speak_reply_fast(msg, epoch=epoch_start)
                     return
 
                 if action_kind == "__INSPECT_CAMERA__":
@@ -1606,10 +1675,38 @@ class JarvisLive:
 
                 if action_kind == "__OPEN_APP__":
                     app_name = (payload or {}).get("app_name", "")
+                    text_to_type = (payload or {}).get("text_to_type", "")
+                    should_gen = bool((payload or {}).get("generate", False))
                     self.ui.set_active_task("open_app", details=app_name)
+                    if should_gen and text_to_type:
+                        self.ui.set_state("THINKING")
+                        gen_prompt = (
+                            f"User request: {text}\n"
+                            f"Task: Generate ONLY the exact raw code or text to type into {app_name} for: '{text_to_type}'.\n"
+                            "Rules: Output ONLY the raw code/text itself. No markdown ``` fences, no explanation, no intro."
+                        )
+                        try:
+                            gen_out = await loop.run_in_executor(
+                                None,
+                                lambda: llm_client.call_unified_text(
+                                    prompt=gen_prompt,
+                                    provider=provider,
+                                    model=model,
+                                    timeout=25,
+                                ),
+                            )
+                            gen_out = re.sub(r"^```[a-zA-Z0-9_+-]*\n?", "", (gen_out or "").strip())
+                            gen_out = re.sub(r"\n?```$", "", gen_out).strip()
+                            if gen_out:
+                                text_to_type = gen_out
+                        except Exception as _ge:
+                            print(f"[Ultron] Code/text generation fallback ({_ge})")
+                    open_args = {"app_name": app_name}
+                    if text_to_type:
+                        open_args["text_to_type"] = text_to_type
                     res_str = await loop.run_in_executor(
                         None,
-                        lambda: self._execute_tool_sync("open_app", {"app_name": app_name}),
+                        lambda: self._execute_tool_sync("open_app", open_args),
                     )
                     await self._speak_reply_fast(str(res_str or f"Opened {app_name}, Boss."), epoch=epoch_start)
                     return
@@ -1633,7 +1730,7 @@ class JarvisLive:
                     tools=tools_decl,
                     provider=provider,
                     model=model,
-                    timeout=20,
+                    timeout=45,
                 ),
             )
             if get_speech_epoch() != epoch_start:
@@ -1743,7 +1840,7 @@ class JarvisLive:
         calib_samples: list[float] = []
 
         # 1024 samples @ 16kHz = 64 ms per chunk
-        MAX_SILENCE_CHUNKS = 6    # ~384ms snappy end-of-speech cutoff
+        MAX_SILENCE_CHUNKS = 14   # ~0.9s natural end-of-speech pause (no mid-sentence cutoffs)
         MIN_SPEECH_CHUNKS  = 4    # ~256ms speech minimum (ignores brief mic taps)
         MAX_BUFFER_CHUNKS  = 125  # ~8s max single command
 
@@ -1853,7 +1950,7 @@ class JarvisLive:
             if self._loopback is not None:
                 pc_playing, pc_rms = self._loopback.is_playing()
 
-            speech_start_thr = max(260.0, ambient_rms * 2.85)
+            speech_start_thr = max(45.0, ambient_rms * 2.0)
             if pc_playing:
                 # Raise capture threshold while YouTube/PC speakers are playing to reject speaker bleed
                 speech_start_thr = max(speech_start_thr, min(750.0, pc_rms * 0.65 + 140.0))
