@@ -4036,6 +4036,21 @@ class MainWindow(QMainWindow):
             apply_ui_accent(_ui_color)
 
         self.setWindowTitle(f"{_display} — {APP_VERSION}")
+        try:
+            _ico_path = Path(__file__).resolve().parent / "ultron_logo.ico"
+            _png_path = Path(__file__).resolve().parent / "ultron_avatar.png"
+            _icon_file = _ico_path if _ico_path.exists() else _png_path
+            if _icon_file.exists():
+                _app_icon = QIcon(str(_icon_file))
+                self.setWindowIcon(_app_icon)
+                _qapp = QApplication.instance()
+                if _qapp is not None:
+                    _qapp.setWindowIcon(_app_icon)
+            if sys.platform == "win32":
+                import ctypes
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ultron.ai.assistant")
+        except Exception:
+            pass
         self.setMinimumSize(_MIN_W, _MIN_H)
         self.resize(_DEFAULT_W, _DEFAULT_H)
 
@@ -5210,6 +5225,22 @@ class MainWindow(QMainWindow):
         lay.addWidget(self._voice_hdr_btn)
         lay.addStretch()
 
+        mid_row = QHBoxLayout(); mid_row.setSpacing(10); mid_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        try:
+            _logo_path = Path(__file__).resolve().parent / "ultron_avatar.png"
+            if _logo_path.exists():
+                _logo_pm = QPixmap(str(_logo_path))
+                if not _logo_pm.isNull():
+                    _logo_lbl = QLabel()
+                    _logo_lbl.setPixmap(
+                        _logo_pm.scaled(32, 32, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                    )
+                    _logo_lbl.setStyleSheet("background: transparent;")
+                    _logo_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    mid_row.addWidget(_logo_lbl)
+        except Exception:
+            pass
+
         mid = QVBoxLayout(); mid.setSpacing(1)
         _disp = self._assistant_name.upper()
         self._title_lbl = QLabel(_disp)
@@ -5225,7 +5256,63 @@ class MainWindow(QMainWindow):
         self._sub_lbl.setFont(QFont("Segoe UI", 7, QFont.Weight.DemiBold))
         self._sub_lbl.setStyleSheet("color: #6f7c99; background: transparent; letter-spacing: 2px;")
         mid.addWidget(self._sub_lbl)
-        lay.addLayout(mid)
+        mid_row.addLayout(mid)
+        lay.addLayout(mid_row)
+
+        # Hover-triggered ScrambleText animation (PyQt6 port of motion-scramble-text)
+        _SCRAMBLE_CHARS = "!@#$%^&*()_+-=[]{}|;:,.<>?/~`░▒▓█▀▄■□▪▫●○◆◇◈◊※†‡"
+
+        class _HoverScrambleFilter(QObject):
+            def __init__(self, widget, duration_ms: int = 500):
+                super().__init__(widget)
+                self._w = widget
+                self._dur = duration_ms
+                self._target = widget.text()
+                self._started = 0.0
+                self._timer = QTimer(self)
+                self._timer.setInterval(25)
+                self._timer.timeout.connect(self._tick)
+
+            def _tick(self):
+                import random, time
+                elapsed = (time.perf_counter() - self._started) * 1000.0
+                progress = min(1.0, elapsed / self._dur)
+                if progress >= 1.0:
+                    self._w.setText(self._target)
+                    self._timer.stop()
+                else:
+                    reveal = int(progress * len(self._target))
+                    self._w.setText("".join(
+                        ch if i < reveal or ch == " " else random.choice(_SCRAMBLE_CHARS)
+                        for i, ch in enumerate(self._target)
+                    ))
+
+            def eventFilter(self, obj, ev):
+                from PyQt6.QtCore import QEvent
+                if obj is self._w and ev.type() == QEvent.Type.Enter:
+                    import time
+                    if not self._timer.isActive():
+                        self._target = self._w.text()
+                    self._started = time.perf_counter()
+                    self._timer.start()
+                return False
+
+        def _attach_hover_scramble(widget, duration_ms: int = 500):
+            f = _HoverScrambleFilter(widget, duration_ms)
+            widget.installEventFilter(f)
+            widget._scramble_filter = f
+
+        self._attach_hover_scramble = _attach_hover_scramble
+        def _attach_all_hover_scramble():
+            for w in self.findChildren((QLabel, QPushButton)):
+                if not hasattr(w, "_scramble_filter") and w.text().strip():
+                    _attach_hover_scramble(w, 450)
+        QTimer.singleShot(0, _attach_all_hover_scramble)
+        _attach_hover_scramble(self._title_lbl, 550)
+        _attach_hover_scramble(self._sub_lbl, 550)
+        _attach_hover_scramble(self._drawer_btn, 450)
+        _attach_hover_scramble(self._ctrl_btn, 450)
+        _attach_hover_scramble(self._voice_hdr_btn, 450)
         lay.addStretch()
 
         right_col = QVBoxLayout(); right_col.setSpacing(1)
@@ -5350,6 +5437,7 @@ class MainWindow(QMainWindow):
         lay.addLayout(self._build_input_row())
 
         self._interrupt_btn = QPushButton("STOP / INTERRUPT  [ESC]")
+        self._attach_hover_scramble(self._interrupt_btn, 500)
         self._interrupt_btn.setFixedHeight(36)
         self._interrupt_btn.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
         self._interrupt_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -6112,7 +6200,7 @@ class MainWindow(QMainWindow):
 
         lay.addWidget(_fl("[F4] Mute  ·  [F11] Fullscreen"))
         lay.addStretch()
-        lay.addWidget(_fl("By FatihMakes", C.PRI_DIM))
+        lay.addWidget(_fl("By AlhanMakes", C.PRI_DIM))
         return w
 
     def _on_file_selected(self, path: str):
