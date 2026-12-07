@@ -1323,7 +1323,7 @@ class JarvisLive:
             return f"OpenCV frame inspection error: {e}"
 
     async def _speak_reply_fast(self, text: str, epoch: int | None = None) -> None:
-        if not text or getattr(self.ui, "muted", False):
+        if not text:
             return
         from core.tts import get_speech_epoch
         epoch_before = epoch if epoch is not None else get_speech_epoch()
